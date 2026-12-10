@@ -157,37 +157,51 @@ final class mMTPTests: XCTestCase {
             storageInfo: { mock.storages[0] }
         ))
 
+        let authToken = Data("\(server.authUser):\(server.authPass)".utf8).base64EncodedString()
+        let auth: [String: String] = ["authorization": "Basic \(authToken)"]
+
+        // Sans auth -> 401
+        let unauth = server.processRequest(method: "OPTIONS", rawTarget: "/huion/", headers: [:], body: Data())
+        XCTAssertEqual(unauth.status, 401)
+
         // OPTIONS
-        let opt = server.processRequest(method: "OPTIONS", rawTarget: "/huion/", headers: [:], body: Data())
+        let opt = server.processRequest(method: "OPTIONS", rawTarget: "/huion/", headers: auth, body: Data())
         XCTAssertEqual(opt.status, 200)
         XCTAssertEqual(opt.headers["DAV"], "1, 2")
 
         // PROPFIND racine
-        let pf = server.processRequest(method: "PROPFIND", rawTarget: "/huion/", headers: ["depth": "1"], body: Data())
+        var pfHeaders = auth; pfHeaders["depth"] = "1"
+        let pf = server.processRequest(method: "PROPFIND", rawTarget: "/huion/", headers: pfHeaders, body: Data())
         XCTAssertEqual(pf.status, 207)
         let pfBody = String(decoding: pf.body, as: UTF8.self)
         XCTAssertTrue(pfBody.contains("DCIM"))
-        XCTAssertTrue(pfBody.contains("quota-available-bytes"))
+        XCTAssertTrue(pfBody.contains("<D:collection/>"))
+
+        // PROPFIND quota -> 404 propstat (contournement timeout 90s macOS webdavfs)
+        let qpf = server.processRequest(method: "PROPFIND", rawTarget: "/huion/", headers: pfHeaders, body: Data("<D:quota-available-bytes/>".utf8))
+        XCTAssertEqual(qpf.status, 207)
+        XCTAssertTrue(String(decoding: qpf.body, as: UTF8.self).contains("404 Not Found"))
 
         // GET avec Range
-        let getRange = server.processRequest(method: "GET", rawTarget: "/huion/DCIM/Croquis.CLIP", headers: ["range": "bytes=0-4"], body: Data())
+        var rangeHeaders = auth; rangeHeaders["range"] = "bytes=0-4"
+        let getRange = server.processRequest(method: "GET", rawTarget: "/huion/DCIM/Croquis.CLIP", headers: rangeHeaders, body: Data())
         XCTAssertEqual(getRange.status, 206)
         XCTAssertEqual(String(decoding: getRange.body, as: UTF8.self), "HELLO")
 
         // PUT + GET
-        let put = server.processRequest(method: "PUT", rawTarget: "/huion/DCIM/Test.PNG", headers: [:], body: Data("PNGDATA".utf8))
+        let put = server.processRequest(method: "PUT", rawTarget: "/huion/DCIM/Test.PNG", headers: auth, body: Data("PNGDATA".utf8))
         XCTAssertEqual(put.status, 201)
-        let getNew = server.processRequest(method: "GET", rawTarget: "/huion/DCIM/Test.PNG", headers: [:], body: Data())
+        let getNew = server.processRequest(method: "GET", rawTarget: "/huion/DCIM/Test.PNG", headers: auth, body: Data())
         XCTAssertEqual(getNew.status, 200)
         XCTAssertEqual(String(decoding: getNew.body, as: UTF8.self), "PNGDATA")
 
         // Fichiers AppleDouble (._*) gérés en RAM sans polluer MTP
-        let putDot = server.processRequest(method: "PUT", rawTarget: "/huion/DCIM/._Test.PNG", headers: [:], body: Data([0x00, 0x05]))
+        let putDot = server.processRequest(method: "PUT", rawTarget: "/huion/DCIM/._Test.PNG", headers: auth, body: Data([0x00, 0x05]))
         XCTAssertEqual(putDot.status, 201)
         XCTAssertFalse(mock.objects.values.contains(where: { $0.filename == "._Test.PNG" }))
 
         // LOCK / UNLOCK
-        let lock = server.processRequest(method: "LOCK", rawTarget: "/huion/DCIM/Test.PNG", headers: [:], body: Data())
+        let lock = server.processRequest(method: "LOCK", rawTarget: "/huion/DCIM/Test.PNG", headers: auth, body: Data())
         XCTAssertEqual(lock.status, 200)
         XCTAssertNotNil(lock.headers["Lock-Token"])
     }
@@ -197,5 +211,16 @@ final class mMTPTests: XCTestCase {
         XCTAssertTrue(VersionCompare.isNewer("v2.0", than: "1.9.9"))
         XCTAssertFalse(VersionCompare.isNewer("1.0.0", than: "1.0.0"))
         XCTAssertFalse(VersionCompare.isNewer("0.9.5", than: "1.0.0"))
+    }
+
+    func testAsciiSlugRemovesDiacritics() {
+        XCTAssertEqual(
+            MTPDeviceDescriptor.asciiSlug("Espace de stockage interne partagé", fallback: "vol"),
+            "espace-de-stockage-interne-partage"
+        )
+        XCTAssertEqual(
+            MTPDeviceDescriptor.asciiSlug("Huion Note E", fallback: "dev"),
+            "huion-note-e"
+        )
     }
 }

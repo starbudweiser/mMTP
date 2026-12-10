@@ -19,44 +19,32 @@ enum FinderMounter {
     }
 
     /// Monte une URL WebDAV locale dans `/Volumes/` et renvoie le point de montage réel.
-    static func mount(webdavURL: URL, volumeName: String) async throws -> URL {
+    static func mount(webdavURL: URL, volumeName: String, user: String? = nil, password: String? = nil) async throws -> URL {
         try await withCheckedThrowingContinuation { cont in
             DispatchQueue.global(qos: .userInitiated).async {
-                // 1. Tentative native via NetFSMountURLSync
-                let openOpts: NSMutableDictionary = [kNAUIOptionKey: kNAUIOptionNoUI]
-                let mountOpts: NSMutableDictionary = [kNetFSAllowSubMountsKey: true]
+                let openOpts = NSMutableDictionary()
+                openOpts[kNAUIOptionKey as String] = kNAUIOptionNoUI as String
+                openOpts[kNetFSAllowLoopbackKey as String] = true
+                if user == nil {
+                    openOpts[kNetFSUseGuestKey as String] = true
+                }
                 var mountpoints: Unmanaged<CFArray>?
                 let status = NetFSMountURLSync(
                     webdavURL as CFURL,
                     nil,
-                    nil,
-                    nil,
+                    user as CFString?,
+                    password as CFString?,
                     openOpts as CFMutableDictionary,
-                    mountOpts as CFMutableDictionary,
+                    nil,
                     &mountpoints
                 )
-                if status == 0,
+                if (status == 0 || status == EEXIST),
                    let array = mountpoints?.takeRetainedValue() as? [String],
                    let first = array.first {
                     cont.resume(returning: URL(fileURLWithPath: first))
                     return
                 }
-
-                // 2. Fallback via /sbin/mount_webdav sur un dossier dédié dans /Volumes
-                let safeName = sanitizeVolumeName(volumeName)
-                let fallbackPoint = URL(fileURLWithPath: "/Volumes/\(safeName)")
-                do {
-                    try FileManager.default.createDirectory(at: fallbackPoint, withIntermediateDirectories: true)
-                    let (exitCode, output) = runProcess("/sbin/mount_webdav", ["-S", "-v", safeName, webdavURL.absoluteString, fallbackPoint.path])
-                    if exitCode == 0 {
-                        cont.resume(returning: fallbackPoint)
-                    } else {
-                        try? FileManager.default.removeItem(at: fallbackPoint)
-                        cont.resume(throwing: MountError.ejectFailed(output.isEmpty ? "mount_webdav (\(exitCode))" : output))
-                    }
-                } catch {
-                    cont.resume(throwing: status != 0 ? MountError.netfsFailed(status) : error)
-                }
+                cont.resume(throwing: MountError.netfsFailed(status))
             }
         }
     }

@@ -51,12 +51,19 @@ struct MTPDeviceDescriptor: Identifiable, Hashable, Sendable {
     }
 
     var slug: String {
-        let allowed = CharacterSet.alphanumerics
-        let cleaned = productName.lowercased().unicodeScalars.map {
-            allowed.contains($0) ? Character($0) : "-"
+        Self.asciiSlug(productName, fallback: "device-\(locationID)")
+    }
+
+    static func asciiSlug(_ raw: String, fallback: String) -> String {
+        let folded = raw.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+        let mapped = folded.unicodeScalars.map { scalar -> Character in
+            if scalar.isASCII && ((scalar.value >= 97 && scalar.value <= 122) || (scalar.value >= 48 && scalar.value <= 57)) {
+                return Character(scalar)
+            }
+            return "-"
         }
-        let collapsed = String(cleaned).split(separator: "-").joined(separator: "-")
-        return collapsed.isEmpty ? "device-\(locationID)" : collapsed
+        let collapsed = String(mapped).split(separator: "-").joined(separator: "-")
+        return collapsed.isEmpty ? fallback : collapsed
     }
 }
 
@@ -93,12 +100,7 @@ struct MTPStorageInfo: Identifiable, Hashable, Sendable {
     }
 
     var slug: String {
-        let allowed = CharacterSet.alphanumerics
-        let base = displayName.lowercased().unicodeScalars.map {
-            allowed.contains($0) ? Character($0) : "-"
-        }
-        let s = String(base).split(separator: "-").joined(separator: "-")
-        return s.isEmpty ? String(format: "vol-%08x", storageID) : s
+        MTPDeviceDescriptor.asciiSlug(displayName, fallback: String(format: "vol-%08x", storageID))
     }
 }
 

@@ -355,7 +355,10 @@ struct MainWindowView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .matSurface(radius: 11, fill: Theme.solid)
                 } else {
-                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+                    let cols = dev.volumes.count == 1
+                        ? [GridItem(.flexible())]
+                        : [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)]
+                    LazyVGrid(columns: cols, spacing: 10) {
                         ForEach(dev.volumes) { vol in
                             volumeCard(device: dev, volume: vol)
                         }
@@ -406,6 +409,13 @@ struct MainWindowView: View {
                     .foregroundStyle(Theme.accentText)
                     .lineLimit(1)
                     .truncationMode(.middle)
+            } else if case .error(let errMsg) = volume.status {
+                Text(errMsg)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Theme.red)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .help(errMsg)
             } else {
                 Text("127.0.0.1:\(String(store.bridgePort))\(volume.webdavPath)")
                     .font(.system(size: 11.5, design: .monospaced))

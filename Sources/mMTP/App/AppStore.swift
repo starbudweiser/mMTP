@@ -39,6 +39,8 @@ final class AppStore: ObservableObject {
     private let webdav = WebDAVServer()
     private var clients: [String: MTPClientProtocol] = [:]
     private var devicePrefs: [String: DeviceBehaviorPrefs] = [:]
+    private let hiddenLock = NSLock()
+    private nonisolated(unsafe) var showHiddenByDevice: [String: Bool] = [:]
     private var updateTimer: Timer?
     private var demoMode = false
 
@@ -231,8 +233,10 @@ final class AppStore: ObservableObject {
                         self.devices[idx].volumes = []
                     } else {
                         self.devices[idx].connectionState = .ready
-                        self.devices[idx].volumes = storages.map { st in
-                            let slug = "\(descriptor.slug)-\(st.slug)"
+                        self.devices[idx].volumes = storages.enumerated().map { offset, st in
+                            let slug = storages.count == 1
+                                ? descriptor.slug
+                                : "\(descriptor.slug)-\(offset + 1)"
                             return MTPVolumeState(
                                 id: "\(devID)/\(st.storageID)",
                                 deviceID: devID,
@@ -295,15 +299,20 @@ final class AppStore: ObservableObject {
         devices[dIdx].volumes[vIdx].status = .mounting
         onStatusChanged?()
 
+        hiddenLock.withLock {
+            showHiddenByDevice[deviceID] = devices[dIdx].behavior.showHiddenFiles
+        }
+
         let share = WebDAVMountedShare(
             slug: slug,
             storageID: vol.storage.storageID,
             displayName: mountLabel,
             client: client,
             showHiddenFiles: { [weak self] in
-                MainActor.assumeIsolated {
-                    self?.devices.first(where: { $0.id == deviceID })?.behavior.showHiddenFiles ?? false
-                }
+                guard let self else { return false }
+                self.hiddenLock.lock()
+                defer { self.hiddenLock.unlock() }
+                return self.showHiddenByDevice[deviceID] ?? false
             },
             storageInfo: { vol.storage }
         )
@@ -315,7 +324,12 @@ final class AppStore: ObservableObject {
         }
 
         do {
-            let mountPoint = try await FinderMounter.mount(webdavURL: url, volumeName: mountLabel)
+            let mountPoint = try await FinderMounter.mount(
+                webdavURL: url,
+                volumeName: mountLabel,
+                user: webdav.authUser,
+                password: webdav.authPass
+            )
             if let di = devices.firstIndex(where: { $0.id == deviceID }),
                let vi = devices[di].volumes.firstIndex(where: { $0.id == volumeID }) {
                 devices[di].volumes[vi].status = .mounted(mountPoint)
@@ -400,6 +414,9 @@ final class AppStore: ObservableObject {
     func updateBehavior(for deviceID: String, _ mutate: (inout DeviceBehaviorPrefs) -> Void) {
         guard let idx = devices.firstIndex(where: { $0.id == deviceID }) else { return }
         mutate(&devices[idx].behavior)
+        hiddenLock.withLock {
+            showHiddenByDevice[deviceID] = devices[idx].behavior.showHiddenFiles
+        }
         devicePrefs[deviceID] = devices[idx].behavior
         saveDevicePrefs()
     }

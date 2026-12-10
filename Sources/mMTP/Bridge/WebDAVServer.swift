@@ -24,8 +24,11 @@ final class WebDAVServer {
 
     private(set) var activePort: UInt16 = 0
     private(set) var isRunning = false
+    let authUser = "mmtp"
+    let authPass = UUID().uuidString.replacingOccurrences(of: "-", with: "")
 
     var onActivity: ((ActivityEntry.Kind, String, String, Int) -> Void)?
+    var onDebugLog: ((String) -> Void)?
 
     func start(preferredPort: UInt16?) throws -> UInt16 {
         stop()
@@ -98,29 +101,44 @@ final class WebDAVServer {
 
     func shareURL(for slug: String) -> URL? {
         guard isRunning, activePort > 0 else { return nil }
-        return URL(string: "http://127.0.0.1:\(activePort)/\(slug)/")
+        return URL(string: "http://127.0.0.1:\(activePort)/\(slug)")
     }
 
     // MARK: - Connexions HTTP/1.1
 
     private func handleConnection(_ conn: NWConnection) {
+        onDebugLog?("CONN OPEN")
+        conn.stateUpdateHandler = { [weak self] st in
+            self?.onDebugLog?("CONN STATE \(st)")
+        }
         conn.start(queue: queue)
         receiveRequest(on: conn, buffer: Data())
     }
 
     private func receiveRequest(on conn: NWConnection, buffer: Data) {
+        let sep = Data("\r\n\r\n".utf8)
+        if buffer.range(of: sep) != nil {
+            handleBufferedRequest(on: conn, acc: buffer)
+            return
+        }
         conn.receive(minimumIncompleteLength: 1, maximumLength: 262_144) { [weak self] data, _, isComplete, error in
             guard let self else { conn.cancel(); return }
             if error != nil { conn.cancel(); return }
             var acc = buffer
             if let data { acc.append(data) }
 
-            let sep = Data("\r\n\r\n".utf8)
-            guard let headerRange = acc.range(of: sep) else {
+            guard acc.range(of: sep) != nil else {
                 if isComplete { conn.cancel() }
                 else { self.receiveRequest(on: conn, buffer: acc) }
                 return
             }
+            self.handleBufferedRequest(on: conn, acc: acc)
+        }
+    }
+
+    private func handleBufferedRequest(on conn: NWConnection, acc: Data) {
+        let sep = Data("\r\n\r\n".utf8)
+        guard let headerRange = acc.range(of: sep) else { conn.cancel(); return }
 
             let headerData = acc[..<headerRange.lowerBound]
             guard let headerStr = String(data: headerData, encoding: .utf8) else {
@@ -146,6 +164,7 @@ final class WebDAVServer {
                 conn.send(content: Data("HTTP/1.1 100 Continue\r\n\r\n".utf8), completion: .contentProcessed { _ in })
             }
 
+            let shouldKeepAlive = headers["connection"]?.lowercased() != "close"
             let bodyStart = headerRange.upperBound
             let existingBody = Data(acc[bodyStart...])
             let contentLength = Int(headers["content-length"] ?? "0") ?? 0
@@ -154,28 +173,30 @@ final class WebDAVServer {
             if isChunked {
                 self.readChunkedBody(conn: conn, initial: existingBody) { body in
                     let resp = self.processRequest(method: method, rawTarget: rawTarget, headers: headers, body: body)
-                    self.sendResponse(resp, on: conn)
+                    self.sendResponse(resp, keepAlive: false, leftover: Data(), on: conn)
                 }
             } else if existingBody.count < contentLength {
-                self.readFixedBody(conn: conn, acc: existingBody, targetLength: contentLength) { body in
+                self.readFixedBody(conn: conn, acc: existingBody, targetLength: contentLength) { body, leftover in
                     let resp = self.processRequest(method: method, rawTarget: rawTarget, headers: headers, body: body)
-                    self.sendResponse(resp, on: conn)
+                    self.sendResponse(resp, keepAlive: shouldKeepAlive, leftover: leftover, on: conn)
                 }
             } else {
                 let body = contentLength > 0 ? Data(existingBody.prefix(contentLength)) : Data()
+                let leftover = contentLength < existingBody.count ? Data(existingBody.dropFirst(contentLength)) : Data()
                 let resp = self.processRequest(method: method, rawTarget: rawTarget, headers: headers, body: body)
-                self.sendResponse(resp, on: conn)
+                self.sendResponse(resp, keepAlive: shouldKeepAlive, leftover: leftover, on: conn)
             }
-        }
     }
 
-    private func readFixedBody(conn: NWConnection, acc: Data, targetLength: Int, done: @escaping (Data) -> Void) {
+    private func readFixedBody(conn: NWConnection, acc: Data, targetLength: Int, done: @escaping (Data, Data) -> Void) {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 262_144) { [weak self] data, _, isComplete, _ in
             guard let self else { conn.cancel(); return }
             var next = acc
             if let data { next.append(data) }
             if next.count >= targetLength || isComplete {
-                done(Data(next.prefix(targetLength)))
+                let body = Data(next.prefix(targetLength))
+                let leftover = targetLength < next.count ? Data(next.dropFirst(targetLength)) : Data()
+                done(body, leftover)
             } else {
                 self.readFixedBody(conn: conn, acc: next, targetLength: targetLength, done: done)
             }
@@ -221,21 +242,34 @@ final class WebDAVServer {
         }
     }
 
-    private func sendResponse(_ response: HTTPResponse, on conn: NWConnection) {
+    private func sendResponse(_ response: HTTPResponse, keepAlive: Bool, leftover: Data, on conn: NWConnection) {
         var head = "HTTP/1.1 \(response.status) \(response.reason)\r\n"
         head += "Server: mMTP-WebDAV/1.0\r\n"
         head += "Date: \(Self.rfc1123(Date()))\r\n"
-        head += "Connection: close\r\n"
-        head += "Content-Length: \(response.body.count)\r\n"
+        head += keepAlive ? "Connection: keep-alive\r\n" : "Connection: close\r\n"
+        if response.headers["Content-Length"] == nil {
+            head += "Content-Length: \(response.body.count)\r\n"
+        }
         for (k, v) in response.headers {
             head += "\(k): \(v)\r\n"
         }
         head += "\r\n"
+        onDebugLog?("RESP \(response.status) len=\(response.body.count) keepAlive=\(keepAlive)")
         var payload = Data(head.utf8)
         payload.append(response.body)
-        conn.send(content: payload, completion: .contentProcessed { _ in
-            conn.cancel()
-        })
+        if keepAlive {
+            conn.send(content: payload, completion: .contentProcessed { [weak self] err in
+                if err != nil {
+                    conn.cancel()
+                } else {
+                    self?.receiveRequest(on: conn, buffer: leftover)
+                }
+            })
+        } else {
+            conn.send(content: payload, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                conn.cancel()
+            })
+        }
     }
 
     // MARK: - Traitement WebDAV
@@ -248,9 +282,22 @@ final class WebDAVServer {
     }
 
     func processRequest(method: String, rawTarget: String, headers: [String: String], body: Data) -> HTTPResponse {
-        let pathOnly = rawTarget.split(separator: "?", maxSplits: 1).first.map(String.init) ?? rawTarget
+        onDebugLog?("REQ \(method) \(rawTarget) body=\(String(decoding: body, as: UTF8.self).prefix(180))")
+        let normalizedTarget: String
+        if rawTarget.lowercased().hasPrefix("http://"), let u = URL(string: rawTarget) {
+            normalizedTarget = u.path
+        } else {
+            normalizedTarget = rawTarget
+        }
+        let pathOnly = normalizedTarget.split(separator: "?", maxSplits: 1).first.map(String.init) ?? normalizedTarget
         let decodedPath = pathOnly.removingPercentEncoding ?? pathOnly
         let components = decodedPath.split(separator: "/").map(String.init)
+
+        if !isAuthorized(headers: headers) {
+            return HTTPResponse(status: 401, reason: "Unauthorized", headers: [
+                "WWW-Authenticate": "Basic realm=\"mMTP\""
+            ])
+        }
 
         if method == "OPTIONS" {
             return HTTPResponse(status: 200, reason: "OK", headers: [
@@ -258,6 +305,11 @@ final class WebDAVServer {
                 "Allow": "OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, PROPPATCH, MKCOL, MOVE, LOCK, UNLOCK",
                 "MS-Author-Via": "DAV"
             ])
+        }
+
+        if components.isEmpty && method == "PROPFIND" {
+            let xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\">\(Self.davFolderResponse(href: "/", modified: Date(), quotaQuery: false))</D:multistatus>"
+            return HTTPResponse(status: 207, reason: "Multi-Status", headers: ["Content-Type": "text/xml; charset=\"utf-8\""], body: Data(xml.utf8))
         }
 
         guard let slug = components.first else {
@@ -282,7 +334,8 @@ final class WebDAVServer {
         switch method {
         case "PROPFIND":
             let depth = headers["depth"] ?? "1"
-            return handlePropfind(share: share, relComponents: relComponents, depth: depth)
+            let bodyStr = String(decoding: body, as: UTF8.self)
+            return handlePropfind(share: share, relComponents: relComponents, depth: depth, bodyStr: bodyStr)
 
         case "PROPPATCH":
             let xml = """
@@ -343,18 +396,17 @@ final class WebDAVServer {
         }
     }
 
-    private func handlePropfind(share: WebDAVMountedShare, relComponents: [String], depth: String) -> HTTPResponse {
+    private func handlePropfind(share: WebDAVMountedShare, relComponents: [String], depth: String, bodyStr: String) -> HTTPResponse {
         do {
-            let storage = share.storageInfo()
             let showHidden = share.showHiddenFiles()
             var responsesXML = ""
 
             if relComponents.isEmpty {
+                let isQuotaQuery = bodyStr.contains("quota")
                 responsesXML += Self.davFolderResponse(
                     href: Self.encodePath([share.slug], trailingSlash: true),
                     modified: Date(),
-                    quotaAvailable: storage.freeSpaceInBytes,
-                    quotaUsed: storage.usedBytes
+                    quotaQuery: isQuotaQuery
                 )
                 if depth != "0" {
                     let children = try share.client.listChildren(storageID: share.storageID, parentHandle: MTPClient.rootParentHandle)
@@ -379,7 +431,7 @@ final class WebDAVServer {
             return HTTPResponse(
                 status: 207,
                 reason: "Multi-Status",
-                headers: ["Content-Type": "application/xml; charset=utf-8"],
+                headers: ["Content-Type": "text/xml; charset=\"utf-8\""],
                 body: Data(xml.utf8)
             )
         } catch {
@@ -390,9 +442,14 @@ final class WebDAVServer {
 
     private func handleGet(share: WebDAVMountedShare, relComponents: [String], headers: [String: String], headOnly: Bool) -> HTTPResponse {
         do {
-            guard let obj = try share.client.resolvePath(storageID: share.storageID, pathComponents: relComponents),
-                  !obj.isFolder else {
+            if relComponents.isEmpty {
+                return HTTPResponse(status: 200, reason: "OK", headers: ["Content-Type": "text/plain; charset=utf-8"])
+            }
+            guard let obj = try share.client.resolvePath(storageID: share.storageID, pathComponents: relComponents) else {
                 return HTTPResponse(status: 404, reason: "Not Found")
+            }
+            if obj.isFolder {
+                return HTTPResponse(status: 200, reason: "OK", headers: ["Last-Modified": Self.rfc1123(obj.modificationDate)])
             }
             var respHeaders: [String: String] = [
                 "Accept-Ranges": "bytes",
@@ -553,22 +610,50 @@ final class WebDAVServer {
         }
     }
 
+    private func isAuthorized(headers: [String: String]) -> Bool {
+        guard let auth = headers["authorization"], auth.lowercased().hasPrefix("basic ") else {
+            return false
+        }
+        let b64 = String(auth.dropFirst(6)).trimmingCharacters(in: .whitespaces)
+        guard let decoded = Data(base64Encoded: b64),
+              let pair = String(data: decoded, encoding: .utf8) else {
+            return false
+        }
+        return pair == "\(authUser):\(authPass)"
+    }
+
     static func isMacOSMetadataName(_ name: String) -> Bool {
         name.hasPrefix("._") || name == ".DS_Store" || name == ".TemporaryItems" || name == ".Trashes" || name == ".Spotlight-V100"
     }
 
     // MARK: - XML & HTTP helpers
 
-    static func davFolderResponse(href: String, modified: Date, quotaAvailable: UInt64, quotaUsed: UInt64) -> String {
-        """
+    static func davFolderResponse(href: String, modified: Date, quotaQuery: Bool) -> String {
+        if quotaQuery {
+            // Contourne le bug macOS webdavfs (timeout interne de 90s sur les requêtes PROPFIND quota)
+            return """
+            <D:response>
+              <D:href>\(xmlEscape(href))</D:href>
+              <D:propstat>
+                <D:prop>
+                  <D:quota-available-bytes/>
+                  <D:quota-used-bytes/>
+                  <D:quota/>
+                  <D:quotaused/>
+                </D:prop>
+                <D:status>HTTP/1.1 404 Not Found</D:status>
+              </D:propstat>
+            </D:response>
+            """
+        }
+        return """
         <D:response>
           <D:href>\(xmlEscape(href))</D:href>
           <D:propstat>
             <D:prop>
               <D:resourcetype><D:collection/></D:resourcetype>
+              <D:creationdate>\(iso8601(modified))</D:creationdate>
               <D:getlastmodified>\(rfc1123(modified))</D:getlastmodified>
-              <D:quota-available-bytes>\(quotaAvailable)</D:quota-available-bytes>
-              <D:quota-used-bytes>\(quotaUsed)</D:quota-used-bytes>
             </D:prop>
             <D:status>HTTP/1.1 200 OK</D:status>
           </D:propstat>
@@ -588,6 +673,7 @@ final class WebDAVServer {
               <D:displayname>\(xmlEscape(item.filename))</D:displayname>
               <D:resourcetype>\(typeTag)</D:resourcetype>
               \(lenTag)
+              <D:creationdate>\(iso8601(item.creationDate))</D:creationdate>
               <D:getlastmodified>\(rfc1123(item.modificationDate))</D:getlastmodified>
               <D:getetag>"\(item.handle)-\(item.size)"</D:getetag>
             </D:prop>
@@ -595,6 +681,14 @@ final class WebDAVServer {
           </D:propstat>
         </D:response>
         """
+    }
+
+    static func iso8601(_ date: Date) -> String {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.timeZone = TimeZone(abbreviation: "GMT")
+        df.dateFormat = "yyyy-MM-dd'T'HH:mm:ss'Z'"
+        return df.string(from: date)
     }
 
     static func encodePath(_ components: [String], trailingSlash: Bool = false) -> String {

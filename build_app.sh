@@ -51,6 +51,7 @@ if [ -z "${NO_INSTALL:-}" ]; then
   pkill -x mMTP 2>/dev/null || true
   rm -rf "$DEST/$APP"
   cp -R "$APP" "$DEST/$APP"
+  touch "$DEST/$APP"
   echo "Installée : $DEST/$APP"
 fi
 
