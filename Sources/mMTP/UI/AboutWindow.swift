@@ -78,6 +78,9 @@ enum AboutWindow {
 
         let icon = NSImageView(image: Theme.appIconImage)
         icon.imageScaling = .scaleProportionallyUpOrDown
+        icon.wantsLayer = true
+        icon.layer?.cornerRadius = 19
+        icon.layer?.masksToBounds = true
         icon.translatesAutoresizingMaskIntoConstraints = false
         icon.widthAnchor.constraint(equalToConstant: 84).isActive = true
         icon.heightAnchor.constraint(equalToConstant: 84).isActive = true

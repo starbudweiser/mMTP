@@ -618,6 +618,7 @@ struct MainWindowView: View {
                 .resizable()
                 .interpolation(.high)
                 .frame(width: 84, height: 84)
+                .clipShape(RoundedRectangle(cornerRadius: 19, style: .continuous))
 
             Text(branded: L.t("empty.title"))
                 .font(.system(size: 22, weight: .bold))
