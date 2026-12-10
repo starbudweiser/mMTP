@@ -98,6 +98,14 @@ enum Theme {
     static var orangeBg: Color { Color(nsColor: orangeBgNS) }
     static var red: Color { Color(nsColor: redNS) }
     static var redBg: Color { Color(nsColor: redBgNS) }
+
+    static var appIconImage: NSImage {
+        if let url = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
+           let img = NSImage(contentsOf: url) {
+            return img
+        }
+        return NSApp.applicationIconImage
+    }
 }
 
 extension View {

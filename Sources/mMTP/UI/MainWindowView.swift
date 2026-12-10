@@ -604,14 +604,10 @@ struct MainWindowView: View {
         VStack(spacing: 14) {
             Spacer()
 
-            ZStack {
-                RoundedRectangle(cornerRadius: 19, style: .continuous)
-                    .fill(Color(nsColor: NSColor(srgbRed: 0.239, green: 0.863, blue: 0.518, alpha: 1)))
-                    .frame(width: 84, height: 84)
-                Image(systemName: "externaldrive.connected.to.line.below")
-                    .font(.system(size: 36, weight: .semibold))
-                    .foregroundStyle(Color.white)
-            }
+            Image(nsImage: Theme.appIconImage)
+                .resizable()
+                .interpolation(.high)
+                .frame(width: 84, height: 84)
 
             Text(branded: L.t("empty.title"))
                 .font(.system(size: 22, weight: .bold))

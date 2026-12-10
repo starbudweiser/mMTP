@@ -76,7 +76,7 @@ enum AboutWindow {
         let version = info["CFBundleShortVersionString"] as? String ?? "1.0.0"
         let build = info["CFBundleVersion"] as? String ?? "1"
 
-        let icon = NSImageView(image: NSApp.applicationIconImage)
+        let icon = NSImageView(image: Theme.appIconImage)
         icon.imageScaling = .scaleProportionallyUpOrDown
         icon.translatesAutoresizingMaskIntoConstraints = false
         icon.widthAnchor.constraint(equalToConstant: 84).isActive = true
