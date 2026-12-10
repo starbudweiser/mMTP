@@ -1,0 +1,201 @@
+import XCTest
+@testable import mMTP
+
+final class MockMTPClient: MTPClientProtocol {
+    var storages: [MTPStorageInfo] = [
+        MTPStorageInfo(
+            storageID: 0x0001_0001,
+            storageType: 3,
+            filesystemType: 2,
+            accessCapability: 0,
+            maxCapacity: 256_000_000_000,
+            freeSpaceInBytes: 144_000_000_000,
+            description: "Stockage interne",
+            volumeLabel: "Huion X50"
+        )
+    ]
+    var objects: [UInt32: MTPObjectInfo] = [:]
+    var payloads: [UInt32: Data] = [:]
+    private var nextHandle: UInt32 = 100
+
+    init() {
+        let folder = MTPObjectInfo(
+            handle: 10,
+            storageID: 0x0001_0001,
+            formatCode: 0x3001,
+            parentHandle: MTPClient.rootParentHandle,
+            filename: "DCIM",
+            size: 0,
+            modificationDate: Date(),
+            creationDate: Date()
+        )
+        let file = MTPObjectInfo(
+            handle: 11,
+            storageID: 0x0001_0001,
+            formatCode: 0x3000,
+            parentHandle: 10,
+            filename: "Croquis.CLIP",
+            size: 12,
+            modificationDate: Date(),
+            creationDate: Date()
+        )
+        objects[10] = folder
+        objects[11] = file
+        payloads[11] = Data("HELLO_HUION!".utf8)
+    }
+
+    func openSession() throws {}
+    func closeSession() {}
+    func listStorages() throws -> [MTPStorageInfo] { storages }
+
+    func listChildren(storageID: UInt32, parentHandle: UInt32) throws -> [MTPObjectInfo] {
+        objects.values.filter { $0.storageID == storageID && $0.parentHandle == parentHandle }
+    }
+
+    func resolvePath(storageID: UInt32, pathComponents: [String]) throws -> MTPObjectInfo? {
+        var parent = MTPClient.rootParentHandle
+        var current: MTPObjectInfo?
+        for comp in pathComponents {
+            guard let found = try listChildren(storageID: storageID, parentHandle: parent).first(where: { $0.filename == comp }) else {
+                return nil
+            }
+            current = found
+            parent = found.handle
+        }
+        return current
+    }
+
+    func readObject(handle: UInt32, offset: UInt64, length: UInt64?) throws -> Data {
+        guard let d = payloads[handle] else { throw MTPError.notFound }
+        let start = Int(min(offset, UInt64(d.count)))
+        let end = length.map { min(d.count, start + Int($0)) } ?? d.count
+        return Data(d[start..<end])
+    }
+
+    func createFolder(storageID: UInt32, parentHandle: UInt32, name: String) throws -> MTPObjectInfo {
+        let h = nextHandle; nextHandle += 1
+        let obj = MTPObjectInfo(handle: h, storageID: storageID, formatCode: 0x3001, parentHandle: parentHandle, filename: name, size: 0, modificationDate: Date(), creationDate: Date())
+        objects[h] = obj
+        return obj
+    }
+
+    func writeFile(storageID: UInt32, parentHandle: UInt32, name: String, data: Data) throws -> MTPObjectInfo {
+        let h = nextHandle; nextHandle += 1
+        let obj = MTPObjectInfo(handle: h, storageID: storageID, formatCode: 0x3000, parentHandle: parentHandle, filename: name, size: UInt64(data.count), modificationDate: Date(), creationDate: Date())
+        objects[h] = obj
+        payloads[h] = data
+        return obj
+    }
+
+    func deleteObject(handle: UInt32, storageID: UInt32, parentHandle: UInt32) throws {
+        objects.removeValue(forKey: handle)
+        payloads.removeValue(forKey: handle)
+    }
+
+    func renameOrMoveObject(handle: UInt32, storageID: UInt32, oldParent: UInt32, newParent: UInt32, newName: String) throws {
+        guard let old = objects[handle] else { throw MTPError.notFound }
+        objects[handle] = MTPObjectInfo(
+            handle: handle,
+            storageID: storageID,
+            formatCode: old.formatCode,
+            parentHandle: newParent,
+            filename: newName,
+            size: old.size,
+            modificationDate: Date(),
+            creationDate: old.creationDate
+        )
+    }
+
+    func invalidateCache(storageID: UInt32?) {}
+}
+
+final class mMTPTests: XCTestCase {
+    func testL10nParityAcrossFourLanguages() {
+        guard let frKeys = L.tables["fr"].map({ Set($0.keys) }) else {
+            return XCTFail("Missing fr table")
+        }
+        for lang in ["en", "es", "it"] {
+            guard let table = L.tables[lang] else {
+                XCTFail("Missing \(lang) table")
+                continue
+            }
+            let keys = Set(table.keys)
+            XCTAssertEqual(frKeys.subtracting(keys), [], "Missing keys in \(lang)")
+            XCTAssertEqual(keys.subtracting(frKeys), [], "Extra keys in \(lang)")
+        }
+        // Vérification obligatoire des clés about.* et upd.*
+        for req in ["about.menu", "about.version", "about.tagline", "about.authors", "about.license", "about.disclaimer", "about.support", "upd.auto", "upd.check"] {
+            XCTAssertTrue(frKeys.contains(req), "Missing required key \(req)")
+        }
+    }
+
+    func testMTPBinaryStringAndContainerRoundTrip() {
+        var data = Data()
+        MTPBinaryWriter.appendPTPString("Huion X50", to: &data)
+        var reader = MTPBinaryReader(data: data)
+        XCTAssertEqual(reader.readPTPString(), "Huion X50")
+
+        let cmd = MTPBinaryWriter.makeCommand(.openSession, transactionID: 7, params: [1])
+        XCTAssertEqual(cmd.count, 16)
+        var cr = MTPBinaryReader(data: cmd)
+        XCTAssertEqual(cr.readUInt32(), 16)
+        XCTAssertEqual(cr.readUInt16(), MTPContainerType.command.rawValue)
+        XCTAssertEqual(cr.readUInt16(), MTPOpCode.openSession.rawValue)
+        XCTAssertEqual(cr.readUInt32(), 7)
+        XCTAssertEqual(cr.readUInt32(), 1)
+    }
+
+    func testWebDAVOperationsAndMacMetadataIsolation() {
+        let server = WebDAVServer()
+        let mock = MockMTPClient()
+        server.registerShare(WebDAVMountedShare(
+            slug: "huion",
+            storageID: 0x0001_0001,
+            displayName: "Huion X50",
+            client: mock,
+            showHiddenFiles: { false },
+            storageInfo: { mock.storages[0] }
+        ))
+
+        // OPTIONS
+        let opt = server.processRequest(method: "OPTIONS", rawTarget: "/huion/", headers: [:], body: Data())
+        XCTAssertEqual(opt.status, 200)
+        XCTAssertEqual(opt.headers["DAV"], "1, 2")
+
+        // PROPFIND racine
+        let pf = server.processRequest(method: "PROPFIND", rawTarget: "/huion/", headers: ["depth": "1"], body: Data())
+        XCTAssertEqual(pf.status, 207)
+        let pfBody = String(decoding: pf.body, as: UTF8.self)
+        XCTAssertTrue(pfBody.contains("DCIM"))
+        XCTAssertTrue(pfBody.contains("quota-available-bytes"))
+
+        // GET avec Range
+        let getRange = server.processRequest(method: "GET", rawTarget: "/huion/DCIM/Croquis.CLIP", headers: ["range": "bytes=0-4"], body: Data())
+        XCTAssertEqual(getRange.status, 206)
+        XCTAssertEqual(String(decoding: getRange.body, as: UTF8.self), "HELLO")
+
+        // PUT + GET
+        let put = server.processRequest(method: "PUT", rawTarget: "/huion/DCIM/Test.PNG", headers: [:], body: Data("PNGDATA".utf8))
+        XCTAssertEqual(put.status, 201)
+        let getNew = server.processRequest(method: "GET", rawTarget: "/huion/DCIM/Test.PNG", headers: [:], body: Data())
+        XCTAssertEqual(getNew.status, 200)
+        XCTAssertEqual(String(decoding: getNew.body, as: UTF8.self), "PNGDATA")
+
+        // Fichiers AppleDouble (._*) gérés en RAM sans polluer MTP
+        let putDot = server.processRequest(method: "PUT", rawTarget: "/huion/DCIM/._Test.PNG", headers: [:], body: Data([0x00, 0x05]))
+        XCTAssertEqual(putDot.status, 201)
+        XCTAssertFalse(mock.objects.values.contains(where: { $0.filename == "._Test.PNG" }))
+
+        // LOCK / UNLOCK
+        let lock = server.processRequest(method: "LOCK", rawTarget: "/huion/DCIM/Test.PNG", headers: [:], body: Data())
+        XCTAssertEqual(lock.status, 200)
+        XCTAssertNotNil(lock.headers["Lock-Token"])
+    }
+
+    func testVersionCompare() {
+        XCTAssertTrue(VersionCompare.isNewer("1.1.0", than: "1.0.0"))
+        XCTAssertTrue(VersionCompare.isNewer("v2.0", than: "1.9.9"))
+        XCTAssertFalse(VersionCompare.isNewer("1.0.0", than: "1.0.0"))
+        XCTAssertFalse(VersionCompare.isNewer("0.9.5", than: "1.0.0"))
+    }
+}

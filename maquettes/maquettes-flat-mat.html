@@ -1,0 +1,719 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<title>mMTP — Maquettes détaillées (Flat Mat Design)</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{
+  font:13px/1.4 -apple-system,"SF Pro Text",system-ui,sans-serif;
+  background:#0b0b0d;color:#eee;-webkit-font-smoothing:antialiased;
+  font-variant-numeric:tabular-nums;
+}
+.top{padding:16px 28px 6px;display:flex;gap:14px;align-items:baseline;flex-wrap:wrap}
+.top h1{font-size:19px;font-weight:700;letter-spacing:-.01em}
+.top h1 .m{color:#3ddc84}
+.top .sub{color:#98989f;font-size:12.5px}
+
+.nav{display:flex;gap:6px;padding:8px 28px;flex-wrap:wrap;align-items:center}
+.nav button{
+  background:#222226;color:#f5f5f7;border:0;padding:7px 14px;border-radius:999px;
+  font:inherit;font-size:12.5px;font-weight:500;cursor:pointer;transition:background .15s,color .15s;
+}
+.nav button:hover{background:#2e2e34}
+.nav button.on{background:#0a84ff;color:#fff;font-weight:600}
+.nav .seg{margin-left:auto;display:inline-flex;background:#222226;border-radius:999px;padding:3px;gap:2px}
+.nav .seg button{padding:4px 13px;font-size:12px;background:none;color:#d4d4dc}
+.nav .seg button.on{background:#3c3c44;color:#fff}
+
+.stage{padding:10px 28px 44px;overflow-x:auto}
+.screen{display:none}
+.screen.on{display:flex;gap:24px;align-items:flex-start;flex-wrap:wrap}
+
+/* ===================== TOKENS FLAT MAT ===================== */
+[data-th=sombre]{
+  --chat:#131316;
+  --win:#1c1c1f;
+  --solid:#232327;
+  --solid2:#2c2c31;
+  --sep:rgba(255,255,255,.09);
+  --fill:rgba(255,255,255,.08);
+  --fill-h:rgba(255,255,255,.12);
+  --fill-p:rgba(255,255,255,.15);
+  --t:#f5f5f7;
+  --t2:rgba(235,235,245,.62);
+  --t3:rgba(235,235,245,.38);
+  --acc:#0a84ff;--onacc:#fff;--acc-text:#0a84ff;--sw-on:#30d158;
+  --brand:#3ddc84;
+  --green:#30d158;--green-bg:rgba(48,209,88,.16);
+  --orange:#ff9f0a;--orange-bg:rgba(255,159,10,.16);
+  --red:#ff453a;--red-bg:rgba(255,69,58,.16);
+  --sh:0 20px 56px rgba(0,0,0,.52);
+  --sh-float:0 12px 32px rgba(0,0,0,.38);
+}
+[data-th=clair]{
+  --chat:#ece3d0;
+  --win:#f7f1e3;
+  --solid:#f7f1e3;
+  --solid2:#fbf7ec;
+  --sep:rgba(43,38,25,.13);
+  --fill:#e1d6bd;
+  --fill-h:#d6c9ab;
+  --fill-p:#dbcdae;
+  --t:#2b2619;
+  --t2:#5c533d;
+  --t3:rgba(43,38,25,.42);
+  --acc:#e78a4e;--onacc:#1c180e;--acc-text:#a8501c;--sw-on:#e78a4e;
+  --brand:#188c4b;
+  --green:#188c4b;--green-bg:rgba(24,140,75,.14);
+  --orange:#764b06;--orange-bg:rgba(180,83,9,.14);
+  --red:#c92a2a;--red-bg:rgba(201,42,42,.13);
+  --sh:0 18px 48px rgba(0,0,0,.18);
+  --sh-float:0 12px 32px rgba(43,38,25,.18);
+}
+
+.mono{font-family:ui-monospace,"SF Mono",Menlo,monospace;font-size:11.5px}
+.m{color:var(--brand)}
+
+/* Boutons & contrôles Flat Mat */
+.btn{
+  display:inline-flex;align-items:center;justify-content:center;gap:6px;
+  height:28px;padding:0 12px;border-radius:999px;border:0;
+  background:var(--fill);color:var(--t);font:inherit;font-size:12px;font-weight:500;
+  cursor:pointer;white-space:nowrap;line-height:1;transition:background .14s;
+}
+.btn:hover{background:var(--fill-h)}
+.btn.lg{height:32px;padding:0 15px;font-size:12.5px}
+.btn.pri{background:var(--acc);color:var(--onacc)}
+.btn.pri:hover{filter:brightness(1.06)}
+.btn.danger{background:var(--red-bg);color:var(--red)}
+.btn.ico{width:28px;padding:0}
+
+.pill{
+  display:inline-flex;align-items:center;justify-content:center;gap:5px;
+  height:21px;padding:0 9px;border-radius:999px;font-size:11px;font-weight:600;white-space:nowrap;
+}
+.pill.ok{background:var(--green-bg);color:var(--green)}
+.pill.warn{background:var(--orange-bg);color:var(--orange)}
+.pill.muted{background:var(--fill);color:var(--t2)}
+
+.dot{width:8px;height:8px;border-radius:50%;background:var(--green);flex:none}
+.dot.warn{background:var(--orange)}
+
+.lights{display:flex;gap:7px;flex:none}
+.lights i{width:12px;height:12px;border-radius:50%;display:block}
+.lights i:nth-child(1){background:#ff5f57}
+.lights i:nth-child(2){background:#febc2e}
+.lights i:nth-child(3){background:#28c840}
+
+.h{font-size:11px;font-weight:600;letter-spacing:.03em;text-transform:uppercase;color:var(--t2);margin-bottom:6px}
+
+/* ===================== ÉCRAN 1 : FENÊTRE PRINCIPALE ===================== */
+.win{
+  width:1100px;height:680px;
+  background:var(--chat);color:var(--t);
+  border-radius:12px;box-shadow:var(--sh);
+  display:grid;grid-template-columns:284px 1fr;grid-template-rows:36px 1fr;
+  overflow:hidden;position:relative;
+}
+.bar{
+  grid-column:1/3;height:36px;display:flex;align-items:center;gap:10px;
+  padding:0 14px;background:var(--chat);
+}
+.brand{font-weight:700;font-size:14px;margin-left:6px}
+.conn{margin-left:auto;display:flex;align-items:center;gap:8px;font-size:12px;color:var(--t2)}
+.conn b{color:var(--t);font-weight:600}
+
+.side-wrap{padding:0 8px 8px 8px;display:flex;flex-direction:column}
+.side{
+  flex:1;background:var(--solid);border-radius:12px;
+  box-shadow:0 0 0 .5px var(--sep);
+  padding:12px;display:flex;flex-direction:column;gap:14px;overflow:hidden;
+}
+.dev-list{display:flex;flex-direction:column;gap:4px}
+.dev{padding:9px 10px;border-radius:10px;cursor:pointer;transition:background .14s}
+.dev:hover{background:var(--fill)}
+.dev.sel{background:var(--fill-p)}
+.dev-top{display:flex;align-items:center;gap:9px}
+.dev-ico{
+  width:28px;height:28px;border-radius:7px;flex:none;
+  background:var(--fill);color:var(--t);
+  display:grid;place-items:center;font-size:11px;font-weight:700;
+}
+.dev-info{min-width:0;flex:1}
+.dev-name{font-weight:600;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dev-sub{font-size:11px;color:var(--t2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dev-foot{display:flex;align-items:center;justify-content:space-between;margin-top:6px;font-size:11px;color:var(--t2)}
+
+.quick-grid{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.quick{
+  height:32px;border-radius:999px;background:var(--fill);color:var(--t);
+  display:flex;align-items:center;justify-content:center;
+  font-size:12px;font-weight:500;cursor:pointer;transition:background .14s;
+}
+.quick:hover{background:var(--fill-h)}
+.quick.sel{background:var(--acc);color:var(--onacc);font-weight:600}
+
+.bridge{
+  margin-top:auto;background:var(--solid2);border-radius:11px;
+  box-shadow:0 0 0 .5px var(--sep);
+  padding:12px;display:flex;flex-direction:column;align-items:center;text-align:center;gap:5px;
+}
+.bridge-title{font-size:12px;font-weight:600;display:flex;align-items:center;gap:6px}
+.bridge-addr{color:var(--acc-text);font-weight:600}
+.bridge-sub{font-size:11px;color:var(--t2)}
+.bridge-actions{display:flex;gap:6px;margin-top:4px}
+
+.main-wrap{padding:0 8px 8px 0;display:flex;flex-direction:column}
+.main{
+  flex:1;background:var(--win);border-radius:12px;
+  box-shadow:0 0 0 .5px var(--sep);
+  padding:16px 18px;display:flex;flex-direction:column;gap:14px;overflow:hidden;
+}
+.hero{display:flex;align-items:center;gap:14px;padding-bottom:12px;border-bottom:.5px solid var(--sep)}
+.hero-ico{
+  width:46px;height:46px;border-radius:12px;flex:none;
+  background:var(--fill);color:var(--t);
+  display:grid;place-items:center;font-size:15px;font-weight:700;
+}
+.hero-meta{min-width:0;flex:1}
+.hero-title{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.hero-title h2{font-size:17px;font-weight:700;letter-spacing:-.01em}
+.hero-sub{font-size:12px;color:var(--t2);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.hero-actions{display:flex;gap:8px;flex:none}
+
+.vol-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.vol{
+  background:var(--solid);border-radius:11px;box-shadow:0 0 0 .5px var(--sep);
+  padding:13px 14px;display:flex;flex-direction:column;gap:8px;
+}
+.vol-top{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.vol-name{font-size:13.5px;font-weight:600}
+.vol-path{font-size:11.5px;color:var(--acc-text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.vol-path.muted{color:var(--t2)}
+.vol-space{display:flex;justify-content:space-between;font-size:11.5px;color:var(--t2)}
+.vol-space b{color:var(--t);font-weight:600}
+.gauge{height:6px;border-radius:999px;background:var(--fill);overflow:hidden}
+.gauge i{display:block;height:100%;background:var(--acc);border-radius:inherit}
+.vol-actions{display:flex;gap:8px;margin-top:2px}
+.vol-actions .btn{flex:1}
+
+.bottom-grid{display:grid;grid-template-columns:1fr 1.35fr;gap:10px;flex:1;min-height:0}
+.panel{
+  background:var(--solid);border-radius:11px;box-shadow:0 0 0 .5px var(--sep);
+  padding:12px 14px;display:flex;flex-direction:column;gap:6px;overflow:hidden;
+}
+.opt{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:6px 0;border-bottom:.5px solid var(--sep)}
+.opt:last-child{border-bottom:0;padding-bottom:0}
+.opt-t{font-size:12.5px;font-weight:500}
+.opt-s{font-size:11px;color:var(--t2)}
+
+.switch{
+  width:38px;height:22px;border-radius:999px;background:var(--fill-p);
+  position:relative;flex:none;cursor:pointer;transition:background .15s;
+}
+.switch::after{
+  content:"";position:absolute;top:2px;left:2px;width:18px;height:18px;
+  border-radius:50%;background:#fff;transition:transform .15s;
+}
+.switch.on{background:var(--sw-on)}
+.switch.on::after{transform:translateX(16px)}
+
+.log-list{display:flex;flex-direction:column;gap:4px}
+.log-row{
+  display:grid;grid-template-columns:64px 1fr auto;gap:8px;align-items:center;
+  padding:5px 8px;border-radius:8px;background:var(--fill);font-size:12px;
+}
+.log-name{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:500}
+.log-meta{font-size:11px;color:var(--t2);white-space:nowrap}
+
+.foot{
+  margin-top:auto;padding-top:8px;border-top:.5px solid var(--sep);
+  display:flex;align-items:center;gap:12px;font-size:11.5px;color:var(--t2);
+}
+.foot .right{margin-left:auto}
+.foot b{color:var(--t);font-weight:600}
+
+/* ===================== ÉCRAN 2 : ÉTAT VIDE & ATTENTE AUTORISATION ===================== */
+.empty-center{
+  flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;
+  text-align:center;gap:12px;padding:24px;
+}
+.app-ico-lg{
+  width:84px;height:84px;border-radius:19px;
+  background:#3ddc84;color:#072615;
+  display:grid;place-items:center;font-weight:800;font-size:28px;
+}
+.empty-center h2{font-size:22px;font-weight:700;letter-spacing:-.02em}
+.empty-center p{font-size:13px;color:var(--t2);max-width:430px}
+.steps-card{
+  margin-top:6px;background:var(--solid);border-radius:12px;box-shadow:0 0 0 .5px var(--sep);
+  padding:14px 20px;max-width:560px;width:100%;text-align:left;display:flex;flex-direction:column;gap:8px;
+}
+.step-row{display:flex;gap:10px;align-items:center;font-size:12.5px;white-space:nowrap}
+.step-num{
+  width:20px;height:20px;border-radius:50%;background:var(--fill-p);color:var(--t);
+  display:grid;place-items:center;font-size:11px;font-weight:700;flex:none;
+}
+.dashed-box{
+  border:1px dashed var(--sep);border-radius:10px;padding:18px 12px;
+  text-align:center;color:var(--t2);font-size:12px;
+}
+.auth-banner{
+  background:var(--orange-bg);border-radius:11px;padding:14px 16px;
+  display:flex;align-items:center;gap:12px;
+}
+.auth-banner b{color:var(--orange);display:block;font-size:13px;margin-bottom:2px}
+.auth-banner span{font-size:12px;color:var(--t)}
+
+/* ===================== ÉCRAN 3 : BARRE DE MENUS ===================== */
+.menubar-demo{
+  width:520px;background:var(--chat);border-radius:12px;box-shadow:var(--sh);
+  padding:0 0 24px 0;overflow:hidden;color:var(--t);
+}
+.macos-bar{
+  height:28px;background:var(--solid);border-bottom:.5px solid var(--sep);
+  display:flex;align-items:center;justify-content:flex-end;gap:14px;padding:0 16px;font-size:12px;
+}
+.mb-item{
+  display:inline-flex;align-items:center;gap:6px;padding:2px 8px;border-radius:6px;
+  background:var(--fill-p);font-weight:500;font-size:12px;
+}
+.mb-svg{width:16px;height:16px;display:block}
+.menu-drop{
+  width:292px;margin:8px 16px 0 auto;
+  background:var(--solid2);border-radius:14px;
+  box-shadow:0 0 0 .5px var(--sep),var(--sh-float);
+  padding:6px;display:flex;flex-direction:column;gap:2px;
+}
+.m-sec{font-size:11px;font-weight:600;color:var(--t3);padding:6px 10px 3px}
+.m-row{
+  height:28px;padding:0 10px;border-radius:7px;
+  display:flex;align-items:center;justify-content:space-between;gap:8px;
+  font-size:13px;cursor:pointer;
+}
+.m-row:hover{background:var(--fill)}
+.m-row.acc{color:var(--acc-text);font-weight:500}
+.m-row .sub{font-size:11.5px;color:var(--t2)}
+.m-sep{height:.5px;background:var(--sep);margin:5px 8px}
+
+/* ===================== ÉCRAN 4 : RÉGLAGES ===================== */
+.settings{
+  width:620px;background:var(--chat);color:var(--t);
+  border-radius:12px;box-shadow:var(--sh);overflow:hidden;
+}
+.st-top{
+  height:78px;border-bottom:.5px solid var(--sep);
+  display:flex;align-items:center;padding:0 16px;gap:14px;
+}
+.st-tabs{display:flex;gap:6px;margin-left:18px}
+.st-tab{
+  width:86px;height:54px;border-radius:12px;
+  display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;
+  font-size:11px;font-weight:500;color:var(--t2);cursor:pointer;
+}
+.st-tab.on{background:var(--fill-p);color:var(--t);font-weight:600}
+.st-tab i{font-style:normal;font-size:16px;line-height:1}
+.st-body{padding:20px 22px 22px;display:flex;flex-direction:column;gap:18px}
+.st-group-title{font-size:12px;font-weight:600;color:var(--t2);margin:0 8px 6px}
+.st-card{background:var(--fill);border-radius:13px;padding:0 14px}
+.st-row{
+  min-height:42px;display:flex;align-items:center;justify-content:space-between;gap:12px;
+  padding:8px 0;border-bottom:.5px solid var(--sep);font-size:13px;
+}
+.st-row:last-child{border-bottom:0}
+.st-seg{display:inline-flex;background:var(--fill);border-radius:999px;padding:2px}
+.st-seg span{padding:4px 12px;border-radius:999px;font-size:12px;color:var(--t2)}
+.st-seg span.on{background:var(--solid2);color:var(--t);font-weight:600;box-shadow:0 0 0 .5px var(--sep)}
+
+/* ===================== ÉCRAN 5 : À PROPOS ===================== */
+.about{
+  width:356px;background:var(--chat);color:var(--t);
+  border-radius:12px;box-shadow:var(--sh);overflow:hidden;
+}
+.about-bar{
+  height:30px;background:var(--solid);border-bottom:.5px solid var(--sep);
+  display:flex;align-items:center;padding:0 12px;
+}
+.about-body{
+  padding:28px;display:flex;flex-direction:column;align-items:center;text-align:center;gap:10px;
+}
+.about-name{font-size:17px;font-weight:700}
+.about-ver{font-size:12px;color:var(--t2);margin-top:-4px;margin-bottom:6px}
+.about-desc{font-size:12px;line-height:1.45}
+.about-auth{font-size:12px;font-weight:700}
+.about-muted{font-size:12px;color:var(--t2);line-height:1.45}
+.about-link{font-size:12px;color:var(--t);text-decoration:underline;margin-top:4px;cursor:pointer}
+</style>
+</head>
+<body data-th="sombre">
+<div class="top">
+  <h1><span class="m">m</span>MTP — Maquettes détaillées (Flat Mat Design)</h1>
+  <span class="sub">Tous les écrans avant codage · Surfaces mates opaques, filets 0,5 px, capsules, vert Android en couleur de marque</span>
+</div>
+
+<nav class="nav" id="nav">
+  <button data-s="s1" class="on">1. Fenêtre principale</button>
+  <button data-s="s2">2. État vide & autorisation MTP</button>
+  <button data-s="s3">3. Barre de menus</button>
+  <button data-s="s4">4. Réglages</button>
+  <button data-s="s5">5. À propos</button>
+  <span class="seg" id="themeSeg">
+    <button data-th="sombre" class="on">Sombre</button>
+    <button data-th="clair">Clair sable</button>
+  </span>
+</nav>
+
+<div class="stage">
+  <!-- 1. FENÊTRE PRINCIPALE -->
+  <section class="screen on" id="s1">
+    <div class="win">
+      <div class="bar">
+        <div class="lights"><i></i><i></i><i></i></div>
+        <div class="brand"><span class="m">m</span>MTP</div>
+        <div class="conn">
+          <span class="dot"></span>
+          <span>Pont WebDAV</span>
+          <b class="mono">127.0.0.1:49152</b>
+          <button class="btn">Actualiser USB</button>
+          <button class="btn ico" title="Réglages">⚙</button>
+        </div>
+      </div>
+
+      <div class="side-wrap">
+        <div class="side">
+          <div>
+            <div class="h">Appareils USB (MTP)</div>
+            <div class="dev-list">
+              <div class="dev sel">
+                <div class="dev-top">
+                  <div class="dev-ico">HX</div>
+                  <div class="dev-info">
+                    <div class="dev-name">Huion X50</div>
+                    <div class="dev-sub">Tablette Android · USB 3.2</div>
+                  </div>
+                </div>
+                <div class="dev-foot">
+                  <span>2 volumes</span>
+                  <span class="pill ok">Monté</span>
+                </div>
+              </div>
+              <div class="dev">
+                <div class="dev-top">
+                  <div class="dev-ico">P9</div>
+                  <div class="dev-info">
+                    <div class="dev-name">Pixel 9 Pro</div>
+                    <div class="dev-sub">Google · USB 3.2</div>
+                  </div>
+                </div>
+                <div class="dev-foot">
+                  <span>1 volume</span>
+                  <span class="pill warn">Disponible</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div>
+            <div class="h">Actions rapides</div>
+            <div class="quick-grid">
+              <div class="quick sel">Tout monter</div>
+              <div class="quick">Tout éjecter</div>
+              <div class="quick">Ouvrir Finder</div>
+              <div class="quick">Journal</div>
+            </div>
+          </div>
+
+          <div class="bridge">
+            <div class="bridge-title"><span class="dot"></span>Pont MTP ↔ WebDAV</div>
+            <div class="bridge-addr mono">http://127.0.0.1:49152</div>
+            <div class="bridge-sub">1 volume monté · Sans kext ni macFUSE</div>
+            <div class="bridge-actions">
+              <button class="btn">Redémarrer</button>
+              <button class="btn">Arrêter</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="main-wrap">
+        <div class="main">
+          <div class="hero">
+            <div class="hero-ico">HX</div>
+            <div class="hero-meta">
+              <div class="hero-title">
+                <h2>Huion X50</h2>
+                <span class="pill ok">Monté dans le Finder</span>
+                <span class="pill muted">MTP 1.1</span>
+              </div>
+              <div class="hero-sub">Huion · USB 3.2 Gen 1 · ID 0x256C:0x006D · Aucun débogage USB requis</div>
+            </div>
+            <div class="hero-actions">
+              <button class="btn lg pri">Ouvrir dans le Finder</button>
+              <button class="btn lg">Éjecter</button>
+            </div>
+          </div>
+
+          <div>
+            <div class="h">Volumes de l'appareil</div>
+            <div class="vol-grid">
+              <div class="vol">
+                <div class="vol-top">
+                  <div class="vol-name">Stockage interne</div>
+                  <span class="pill ok">Monté</span>
+                </div>
+                <div class="vol-path mono">/Volumes/Huion X50</div>
+                <div class="vol-space"><span><b>112 Go</b> utilisés sur 256 Go</span><span>144 Go libres</span></div>
+                <div class="gauge"><i style="width:44%"></i></div>
+                <div class="vol-actions">
+                  <button class="btn pri">Ouvrir dans le Finder</button>
+                  <button class="btn">Éjecter</button>
+                </div>
+              </div>
+              <div class="vol">
+                <div class="vol-top">
+                  <div class="vol-name">Carte SD SanDisk</div>
+                  <span class="pill muted">Non monté</span>
+                </div>
+                <div class="vol-path muted mono">127.0.0.1:49152/sdcard</div>
+                <div class="vol-space"><span><b>62 Go</b> utilisés sur 128 Go</span><span>66 Go libres</span></div>
+                <div class="gauge"><i style="width:48%"></i></div>
+                <div class="vol-actions">
+                  <button class="btn pri">Monter dans le Finder</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="bottom-grid">
+            <div class="panel">
+              <div class="h">Comportement pour Huion X50</div>
+              <div class="opt">
+                <div><div class="opt-t">Montage automatique</div><div class="opt-s">Monter dès le branchement USB</div></div>
+                <div class="switch on"></div>
+              </div>
+              <div class="opt">
+                <div><div class="opt-t">Ouvrir le Finder au montage</div><div class="opt-s">Afficher le volume automatiquement</div></div>
+                <div class="switch on"></div>
+              </div>
+              <div class="opt">
+                <div><div class="opt-t">Afficher les fichiers cachés</div><div class="opt-s">Exposer les dossiers commençant par « . »</div></div>
+                <div class="switch"></div>
+              </div>
+            </div>
+
+            <div class="panel">
+              <div class="h">Activité du pont WebDAV · 48 Mo/s</div>
+              <div class="log-list">
+                <div class="log-row"><span class="pill muted">Lecture</span><span class="log-name">Croquis_chapitre_4.CLIP</span><span class="log-meta">24,6 Mo · En cours</span></div>
+                <div class="log-row"><span class="pill ok">Écriture</span><span class="log-name">Palette_aquarelle.PNG</span><span class="log-meta">3,2 Mo · Il y a 1 min</span></div>
+                <div class="log-row"><span class="pill ok">Montage</span><span class="log-name">/Volumes/Huion X50 (NetFS)</span><span class="log-meta">Il y a 4 min</span></div>
+                <div class="log-row"><span class="pill muted">USB</span><span class="log-name">Session MTP ouverte · Huion X50</span><span class="log-meta">Il y a 4 min</span></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="foot">
+            <span><b>2 appareils</b> détectés · 1 volume monté dans le Finder</span>
+            <span class="right"><b>210 Go</b> libres cumulés sur Huion X50</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 2. ÉTAT VIDE & ATTENTE AUTORISATION -->
+  <section class="screen" id="s2">
+    <div class="win">
+      <div class="bar">
+        <div class="lights"><i></i><i></i><i></i></div>
+        <div class="brand"><span class="m">m</span>MTP</div>
+        <div class="conn">
+          <span class="dot warn"></span>
+          <span>En attente d'appareil USB</span>
+          <button class="btn">Actualiser USB</button>
+          <button class="btn ico">⚙</button>
+        </div>
+      </div>
+
+      <div class="side-wrap">
+        <div class="side">
+          <div>
+            <div class="h">Appareils USB (MTP)</div>
+            <div class="dashed-box">Vos appareils Android apparaîtront ici dès le branchement USB.</div>
+          </div>
+
+          <div class="bridge">
+            <div class="bridge-title"><span class="dot"></span>Pont MTP ↔ WebDAV</div>
+            <div class="bridge-addr mono">127.0.0.1:49152</div>
+            <div class="bridge-sub">En veille · Prêt au montage Finder</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="main-wrap">
+        <div class="main">
+          <div class="empty-center">
+            <div class="app-ico-lg">MTP</div>
+            <h2>Branchez votre appareil dans <span class="m">m</span>MTP</h2>
+            <p>Connectez votre tablette Huion X50 ou votre téléphone Android en USB. Le stockage apparaît ensuite comme un volume natif dans le Finder, sans kext ni macFUSE.</p>
+            <div class="steps-card">
+              <div class="step-row"><span class="step-num">1</span><span>Déverrouillez l'écran de votre tablette ou téléphone Android.</span></div>
+              <div class="step-row"><span class="step-num">2</span><span>Dans la notification USB Android, choisissez <b>Transfert de fichiers (MTP)</b>.</span></div>
+              <div class="step-row"><span class="step-num">3</span><span><span class="m">m</span>MTP détecte l'appareil et monte ses volumes dans le Finder.</span></div>
+            </div>
+            <div class="auth-banner">
+              <div>
+                <b>Exemple d'état « Autorisation requise » (si branché en charge seule)</b>
+                <span>Huion X50 détecté en USB, mais le stockage MTP est verrouillé. Choisissez « Transfert de fichiers » sur l'appareil puis cliquez sur Réessayer.</span>
+              </div>
+              <button class="btn pri">Réessayer</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 3. BARRE DE MENUS -->
+  <section class="screen" id="s3">
+    <div class="menubar-demo">
+      <div class="macos-bar">
+        <span style="color:var(--t2)">Mar. 9 déc. 22:25</span>
+        <span class="mb-item">
+          <svg class="mb-svg" viewBox="0 0 24 24" fill="none">
+            <path d="M5 10.5C5 7.2 8.1 4.5 12 4.5C15.9 4.5 19 7.2 19 10.5V16.5C19 18.2 17.7 19.5 16 19.5H8C6.3 19.5 5 18.2 5 16.5V10.5Z" fill="#3ddc84"/>
+            <path d="M8.5 5.2L7 2.8M15.5 5.2L17 2.8" stroke="#3ddc84" stroke-width="2" stroke-linecap="round"/>
+            <circle cx="9.5" cy="9.5" r="1.2" fill="#072615"/>
+            <circle cx="14.5" cy="9.5" r="1.2" fill="#072615"/>
+            <path d="M9 14.5H15M12 12V17" stroke="#072615" stroke-width="1.8" stroke-linecap="round"/>
+          </svg>
+          <span>1</span>
+        </span>
+      </div>
+
+      <div class="menu-drop">
+        <div class="m-row acc"><span>Ouvrir mMTP</span><span class="sub">⌘O</span></div>
+        <div class="m-sep"></div>
+        <div class="m-sec">HUION X50</div>
+        <div class="m-row"><span>Stockage interne — Ouvrir Finder</span><span class="pill ok">Monté</span></div>
+        <div class="m-row"><span>Éjecter Stockage interne</span><span class="sub">⌘E</span></div>
+        <div class="m-row"><span>Monter Carte SD SanDisk</span><span class="sub">128 Go</span></div>
+        <div class="m-sep"></div>
+        <div class="m-sec">PIXEL 9 PRO</div>
+        <div class="m-row"><span>Monter Stockage interne</span><span class="sub">256 Go</span></div>
+        <div class="m-sep"></div>
+        <div class="m-row"><span>Tout éjecter</span><span class="sub">⇧⌘E</span></div>
+        <div class="m-row"><span>Actualiser les appareils USB</span><span class="sub">⌘R</span></div>
+        <div class="m-sep"></div>
+        <div class="m-row"><span>Réglages…</span><span class="sub">⌘,</span></div>
+        <div class="m-row"><span>À propos de mMTP</span></div>
+        <div class="m-row"><span>Quitter mMTP</span><span class="sub">⌘Q</span></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 4. RÉGLAGES -->
+  <section class="screen" id="s4">
+    <div class="settings">
+      <div class="st-top">
+        <div class="lights"><i></i><i></i><i></i></div>
+        <div class="st-tabs">
+          <div class="st-tab on"><i>⚙</i><span>Général</span></div>
+          <div class="st-tab"><i>⏏</i><span>Montage</span></div>
+          <div class="st-tab"><i>⇄</i><span>WebDAV</span></div>
+          <div class="st-tab"><i>↻</i><span>Mises à jour</span></div>
+        </div>
+      </div>
+      <div class="st-body">
+        <div>
+          <div class="st-group-title">Apparence et présence</div>
+          <div class="st-card">
+            <div class="st-row">
+              <span>Thème</span>
+              <span class="st-seg"><span>Clair</span><span class="on">Sombre</span><span>Auto</span></span>
+            </div>
+            <div class="st-row">
+              <span>Affichage dans macOS</span>
+              <span class="st-seg"><span>Dock</span><span>Barre</span><span class="on">Les deux</span></span>
+            </div>
+            <div class="st-row">
+              <span>Langue</span>
+              <button class="btn">Système (Français) ⌄</button>
+            </div>
+            <div class="st-row">
+              <span>Lancer à l'ouverture de session</span>
+              <div class="switch on"></div>
+            </div>
+          </div>
+        </div>
+
+        <div>
+          <div class="st-group-title">Montage Finder & Pont WebDAV</div>
+          <div class="st-card">
+            <div class="st-row">
+              <span>Monter automatiquement au branchement</span>
+              <div class="switch on"></div>
+            </div>
+            <div class="st-row">
+              <span>Port local (127.0.0.1)</span>
+              <button class="btn mono">Automatique (49152) ⌄</button>
+            </div>
+            <div class="st-row">
+              <span>Éjecter les volumes à la fermeture</span>
+              <div class="switch on"></div>
+            </div>
+          </div>
+        </div>
+
+        <div>
+          <div class="st-group-title">Mises à jour (GitHub Releases)</div>
+          <div class="st-card">
+            <div class="st-row">
+              <span>Installer automatiquement les mises à jour</span>
+              <div class="switch on"></div>
+            </div>
+            <div class="st-row">
+              <span>Version actuelle : 1.0.0</span>
+              <button class="btn">Rechercher une mise à jour</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 5. À PROPOS -->
+  <section class="screen" id="s5">
+    <div class="about">
+      <div class="about-bar">
+        <div class="lights"><i></i></div>
+      </div>
+      <div class="about-body">
+        <div class="app-ico-lg">MTP</div>
+        <div class="about-name"><span class="m">m</span>MTP</div>
+        <div class="about-ver">Version 1.0.0 (1)</div>
+        <div class="about-desc">Montez le stockage de vos appareils Android et tablettes MTP directement dans le Finder macOS, sans kext ni macFUSE.</div>
+        <div class="about-auth">Starbudweiser &amp; Gemini (Google)</div>
+        <div class="about-desc">Licence MIT. © 2026 Starbudweiser.</div>
+        <div class="about-muted">DESKTOP MAC TOOLKIT · Fourni en l'état, sans garantie.</div>
+        <div class="about-link">♥ Soutenir le projet</div>
+      </div>
+    </div>
+  </section>
+</div>
+
+<script>
+document.querySelectorAll('#nav > button').forEach(b => b.onclick = () => {
+  document.querySelectorAll('#nav > button').forEach(x => x.classList.toggle('on', x === b));
+  document.querySelectorAll('.screen').forEach(s => s.classList.toggle('on', s.id === b.dataset.s));
+});
+document.querySelectorAll('#themeSeg button').forEach(b => b.onclick = () => {
+  document.body.dataset.th = b.dataset.th;
+  document.querySelectorAll('#themeSeg button').forEach(x => x.classList.toggle('on', x === b));
+});
+document.querySelectorAll('.switch').forEach(s => s.onclick = () => s.classList.toggle('on'));
+</script>
+</body>
+</html>

@@ -1,0 +1,8 @@
+.build/
+.swiftpm/
+mMTP.app/
+mMTP Dev.app/
+dist/
+*.DS_Store
+Icon?
+PASSATION_*.md

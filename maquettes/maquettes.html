@@ -1,0 +1,685 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<title>mMTP — Maquettes comparatives (Socle)</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+:root{--rr:20}
+body{
+  font:13px/1.4 -apple-system,"SF Pro Text",system-ui,sans-serif;
+  background:#0b0b0d;color:#eee;-webkit-font-smoothing:antialiased;
+  font-variant-numeric:tabular-nums;
+}
+.top{padding:16px 28px 6px;display:flex;gap:14px;align-items:baseline;flex-wrap:wrap}
+.top h1{font-size:19px;font-weight:700;letter-spacing:-.01em}
+.top h1 .m{color:#3ddc84}
+.top .sub{color:#98989f;font-size:12.5px}
+
+.tabs{display:flex;gap:6px;padding:8px 28px;flex-wrap:wrap}
+.tabs button{
+  background:#222226;color:#f5f5f7;border:0;padding:7px 16px;border-radius:999px;
+  font:inherit;font-weight:500;cursor:pointer;transition:background .15s,color .15s;
+}
+.tabs button:hover{background:#2e2e34}
+.tabs button.on{background:#3ddc84;color:#082615;font-weight:600}
+
+.tools{display:flex;align-items:center;gap:14px;padding:4px 28px 10px;color:#98989f;flex-wrap:wrap;min-height:38px}
+.tools label{font-size:12px}
+.tools input[type=range]{width:200px;accent-color:#3ddc84;cursor:pointer}
+.tools .seg{display:inline-flex;background:#222226;border-radius:999px;padding:3px;gap:2px}
+.tools .seg button{
+  border:0;background:none;color:#d4d4dc;font:inherit;font-size:12px;
+  padding:4px 13px;border-radius:999px;cursor:pointer;transition:background .15s,color .15s;
+}
+.tools .seg button.on{background:#3c3c44;color:#fff;font-weight:600}
+.tools output{color:#f5f5f7;font-weight:600;min-width:28px;font-size:12px}
+
+.legend{color:#98989f;font-size:12px;padding:0 28px 12px;max-width:1160px}
+.stage{padding:4px 28px 40px;overflow-x:auto}
+
+/* ===================== FENÊTRE COMMUNE ===================== */
+.win{
+  width:1120px;height:690px;
+  display:grid;
+  grid-template-columns:280px 1fr;
+  grid-template-rows:36px 1fr;
+  overflow:hidden;position:relative;
+  background:var(--bg);color:var(--t);
+  border-radius:var(--rw);
+  box-shadow:var(--sh);
+  font-size:13px;
+}
+
+/* Barre de titre compacte 36px */
+.bar{
+  grid-column:1/3;height:36px;
+  display:flex;align-items:center;gap:10px;
+  padding:0 14px;
+  background:var(--bar-bg);
+  border-bottom:var(--bar-bd);
+}
+.lights{display:flex;gap:7px;flex:none}
+.lights i{width:12px;height:12px;border-radius:50%;display:block}
+.lights i:nth-child(1){background:#ff5f57}
+.lights i:nth-child(2){background:#febc2e}
+.lights i:nth-child(3){background:#28c840}
+.brand{font-weight:700;font-size:14px;margin-left:6px;letter-spacing:.01em;flex:none}
+.brand .m{color:var(--brand)}
+.conn{
+  margin-left:auto;display:flex;align-items:center;gap:8px;
+  color:var(--t2);font-size:12px;
+}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--ok);flex:none}
+.mono{font-family:ui-monospace,"SF Mono",Menlo,monospace;font-size:11.5px}
+.conn b{color:var(--t);font-weight:600}
+
+/* Boutons */
+.btn{
+  display:inline-flex;align-items:center;justify-content:center;gap:6px;
+  background:var(--ctl);color:var(--t);border:0;
+  padding:0 11px;height:26px;border-radius:var(--rc);
+  font:inherit;font-size:12px;font-weight:500;cursor:pointer;
+  white-space:nowrap;line-height:1;transition:background .14s;
+}
+.btn:hover{background:var(--ctl-h)}
+.btn.lg{height:32px;padding:0 14px;font-size:12.5px}
+.btn.pri{background:var(--acc);color:var(--onacc);font-weight:600}
+.btn.pri:hover{filter:brightness(1.06)}
+.btn.act{background:var(--action);color:var(--onaction);font-weight:600}
+.btn.ico-only{width:26px;padding:0}
+
+/* Badges / pastilles */
+.pill{
+  display:inline-flex;align-items:center;justify-content:center;gap:5px;
+  height:22px;padding:0 9px;border-radius:var(--rch);
+  font-size:11px;font-weight:600;white-space:nowrap;
+}
+.pill.ok{background:var(--ok-bg);color:var(--ok-fg)}
+.pill.wait{background:var(--warn-bg);color:var(--warn-fg)}
+.pill.info{background:var(--info-bg);color:var(--info-fg)}
+.pill.muted{background:var(--ctl);color:var(--t2)}
+
+/* Colonne de gauche */
+.side{
+  padding:10px;display:flex;flex-direction:column;gap:10px;
+  overflow:hidden;
+  background:var(--side-wrap);
+  border-right:var(--side-bd);
+}
+.side-panel{
+  flex:1;display:flex;flex-direction:column;gap:14px;
+  background:var(--side-card);
+  border:var(--panel-bd);
+  border-radius:var(--rb);
+  padding:12px;overflow:hidden;
+}
+.h{
+  font-size:11px;font-weight:600;letter-spacing:.04em;
+  text-transform:uppercase;color:var(--t2);margin-bottom:6px;
+}
+
+/* Liste appareils USB */
+.dev-list{display:flex;flex-direction:column;gap:6px}
+.dev{
+  padding:9px 10px;border-radius:var(--rrow);cursor:pointer;
+  transition:background .14s;
+}
+.dev:hover{background:var(--hover)}
+.dev.sel{background:var(--sel)}
+.dev-top{display:flex;align-items:center;gap:9px}
+.dev-ico{
+  width:30px;height:30px;border-radius:var(--rsm);flex:none;
+  display:grid;place-items:center;font-size:11.5px;font-weight:700;
+  background:var(--dev-ico-bg);color:var(--dev-ico-fg);
+}
+.dev.alt .dev-ico{background:var(--alt-ico-bg);color:var(--alt-ico-fg)}
+.dev-info{min-width:0;flex:1}
+.dev-name{font-weight:600;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dev-sub{font-size:11px;color:var(--t2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:1px}
+.dev-foot{display:flex;align-items:center;justify-content:space-between;margin-top:6px;font-size:11px;color:var(--t2)}
+
+/* Actions rapides : grille 2x2 symétrique, jamais d'orphelin */
+.quick-grid{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.quick{
+  display:flex;align-items:center;justify-content:center;
+  height:32px;padding:0 8px;border-radius:var(--rch);
+  background:var(--ctl);color:var(--t);font-size:12px;font-weight:500;
+  cursor:pointer;white-space:nowrap;transition:background .14s;
+}
+.quick:hover{background:var(--ctl-h)}
+.quick.sel{background:var(--acc);color:var(--onacc);font-weight:600}
+
+/* Encart résumé pont local (centré selon règle Socle) */
+.bridge{
+  margin-top:auto;
+  background:var(--xfer-bg);
+  border:var(--xfer-bd);
+  border-radius:var(--rb-in);
+  padding:12px;
+  display:flex;flex-direction:column;align-items:center;text-align:center;gap:5px;
+}
+.bridge-title{font-size:12px;font-weight:600;color:var(--t);display:flex;align-items:center;gap:6px}
+.bridge-addr{color:var(--acc-text);font-weight:600}
+.bridge-sub{font-size:11px;color:var(--t2)}
+.bridge-actions{display:flex;gap:6px;margin-top:4px}
+
+/* Zone principale */
+.main-wrap{
+  padding:10px 10px 10px 0;display:flex;flex-direction:column;overflow:hidden;
+  background:var(--bg);
+}
+.main{
+  flex:1;display:flex;flex-direction:column;gap:12px;
+  background:var(--main-card);
+  border:var(--panel-bd);
+  border-radius:var(--rb);
+  padding:16px 18px;overflow:hidden;
+}
+
+/* En-tête de l'appareil sélectionné */
+.hero{
+  display:flex;align-items:center;gap:14px;
+  padding-bottom:12px;border-bottom:var(--row-sep);
+}
+.hero-ico{
+  width:46px;height:46px;border-radius:var(--rb-in);flex:none;
+  display:grid;place-items:center;font-size:16px;font-weight:700;
+  background:var(--dev-ico-bg);color:var(--dev-ico-fg);
+}
+.hero-meta{min-width:0;flex:1}
+.hero-title{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.hero-title h2{font-size:17px;font-weight:700;letter-spacing:-.01em}
+.hero-sub{font-size:12px;color:var(--t2);margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.hero-actions{display:flex;gap:8px;flex:none}
+
+/* Cartes de volumes */
+.vol-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.vol{
+  background:var(--card-in);
+  border:var(--card-bd);
+  border-radius:var(--rb-in);
+  padding:13px 14px;
+  display:flex;flex-direction:column;gap:8px;
+}
+.vol-top{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.vol-name{font-size:13.5px;font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.vol-path{font-size:11.5px;color:var(--acc-text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.vol-path.muted{color:var(--t2)}
+.vol-space{display:flex;justify-content:space-between;font-size:11.5px;color:var(--t2)}
+.vol-space b{color:var(--t);font-weight:600}
+.gauge{height:6px;border-radius:999px;background:var(--ctl);overflow:hidden}
+.gauge i{display:block;height:100%;background:var(--acc);border-radius:inherit}
+.vol-actions{display:flex;gap:8px;margin-top:2px}
+.vol-actions .btn{flex:1}
+
+/* Section basse : 2 colonnes côte à côte (Options + Activité) */
+.bottom-grid{display:grid;grid-template-columns:1fr 1.35fr;gap:10px;flex:1;min-height:0}
+.panel{
+  background:var(--card-in);
+  border:var(--card-bd);
+  border-radius:var(--rb-in);
+  padding:12px 14px;
+  display:flex;flex-direction:column;gap:8px;overflow:hidden;
+}
+
+/* Lignes d'options */
+.opt{
+  display:flex;align-items:center;justify-content:space-between;gap:10px;
+  padding:6px 0;border-bottom:var(--row-sep);
+}
+.opt:last-child{border-bottom:0;padding-bottom:0}
+.opt-t{font-size:12.5px;font-weight:500}
+.opt-s{font-size:11px;color:var(--t2);margin-top:1px}
+.switch{
+  width:34px;height:20px;border-radius:999px;background:var(--ctl);
+  position:relative;flex:none;cursor:pointer;transition:background .15s;
+}
+.switch::after{
+  content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;
+  border-radius:50%;background:#fff;transition:transform .15s;
+}
+.switch.on{background:var(--sw-on)}
+.switch.on::after{transform:translateX(14px)}
+
+/* Journal d'activité WebDAV */
+.log-list{display:flex;flex-direction:column;gap:4px;overflow:hidden}
+.log-row{
+  display:grid;grid-template-columns:64px 1fr auto;gap:8px;align-items:center;
+  padding:5px 8px;border-radius:var(--rsm);font-size:12px;
+  background:var(--log-row);
+}
+.log-name{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--t);font-weight:500}
+.log-meta{font-size:11px;color:var(--t2);white-space:nowrap}
+
+/* Pied de fenêtre */
+.foot{
+  margin-top:auto;padding-top:8px;
+  border-top:var(--row-sep);
+  display:flex;align-items:center;gap:12px;
+  font-size:11.5px;color:var(--t2);
+}
+.foot .right{margin-left:auto}
+.foot b{color:var(--t);font-weight:600}
+
+/* ===================== 1. FLAT ROUND (rayon réglable + pastel) ===================== */
+[data-d=round]{
+  --rw:calc(var(--rr)*1px + 4px);
+  --rb:calc(var(--rr)*1px);
+  --rb-in:calc(var(--rr)*.75px);
+  --rc:calc(var(--rr)*.55px);
+  --rch:999px;
+  --rrow:calc(var(--rr)*.6px);
+  --rsm:calc(var(--rr)*.45px);
+  --sh:0 24px 60px rgba(0,0,0,.38);
+  --bar-bd:0;--side-bd:0;--side-wrap:var(--bg);
+}
+[data-d=round][data-th=sombre]{
+  --bg:#131316;--bar-bg:#131316;--side-card:#232327;--main-card:#1c1c1f;
+  --card-in:#232327;--card-bd:1px solid rgba(255,255,255,.07);
+  --xfer-bg:#2c2c31;--xfer-bd:0;--panel-bd:1px solid rgba(255,255,255,.08);
+  --row-sep:1px solid rgba(255,255,255,.07);
+  --log-row:rgba(255,255,255,.04);
+  --ctl:#2c2c31;--ctl-h:#36363d;
+  --hover:rgba(255,255,255,.06);--sel:rgba(255,255,255,.13);
+  --t:#f5f5f7;--t2:#98989f;
+  --acc:#84c2ff;--onacc:#062847;--acc-text:#84c2ff;
+  --action:#84c2ff;--onaction:#062847;
+  --sw-on:#8ee6ad;
+  --brand:#3ddc84;--ok:#8ee6ad;
+  --ok-bg:#8ee6ad;--ok-fg:#0e331c;
+  --warn-bg:#f9cf87;--warn-fg:#422804;
+  --info-bg:#7dd3e8;--info-fg:#092c36;
+  --dev-ico-bg:#8ee6ad;--dev-ico-fg:#0e331c;
+  --alt-ico-bg:#b8a9ff;--alt-ico-fg:#20164d;
+}
+[data-d=round][data-th=clair]{
+  --bg:#ece3d0;--bar-bg:#ece3d0;--side-card:#f7f1e3;--main-card:#f7f1e3;
+  --card-in:#ece3d0;--card-bd:1px solid rgba(43,38,25,.10);
+  --xfer-bg:#e1d6bd;--xfer-bd:0;--panel-bd:1px solid rgba(43,38,25,.13);
+  --row-sep:1px solid rgba(43,38,25,.10);
+  --log-row:#f7f1e3;
+  --ctl:#e1d6bd;--ctl-h:#d6c8a8;
+  --hover:rgba(43,38,25,.06);--sel:#dbcdae;
+  --t:#2b2619;--t2:#5c533d;
+  --acc:#e78a4e;--onacc:#1c180e;--acc-text:#a8501c;
+  --action:#e78a4e;--onaction:#1c180e;
+  --sw-on:#e78a4e;
+  --brand:#188c4b;--ok:#188c4b;
+  --sh:0 24px 60px rgba(0,0,0,.18);
+  --ok-bg:#8ee6ad;--ok-fg:#0e331c;
+  --warn-bg:#f9cf87;--warn-fg:#422804;
+  --info-bg:#7dd3e8;--info-fg:#092c36;
+  --dev-ico-bg:#8ee6ad;--dev-ico-fg:#0e331c;
+  --alt-ico-bg:#b8a9ff;--alt-ico-fg:#20164d;
+}
+
+/* ===================== 2. SOCLE STANDARD ===================== */
+[data-d=socle]{
+  --rw:8px;--rb:4px;--rb-in:4px;--rc:4px;--rch:4px;--rrow:4px;--rsm:4px;
+  --sh:0 20px 50px rgba(0,0,0,.5);
+  font-size:12.5px;
+}
+[data-d=socle] .side{padding:0}
+[data-d=socle] .side-panel{border-radius:0;border:0}
+[data-d=socle] .main-wrap{padding:0}
+[data-d=socle] .main{border-radius:0;border:0}
+[data-d=socle] .btn.pri{text-transform:uppercase;letter-spacing:.04em;font-size:11.5px}
+[data-d=socle][data-th=sombre]{
+  --bg:#131316;--bar-bg:#232327;--side-wrap:#1c1c1f;--side-card:#1c1c1f;--main-card:#131316;
+  --card-in:#1c1c1f;--card-bd:1px solid #303035;
+  --xfer-bg:#232327;--xfer-bd:1px solid #303035;--panel-bd:0;
+  --bar-bd:1px solid #303035;--side-bd:1px solid #303035;
+  --row-sep:1px solid #303035;--log-row:#232327;
+  --ctl:#2c2c31;--ctl-h:#37373e;
+  --hover:#232327;--sel:#2c2c31;
+  --t:#f5f5f7;--t2:#98989f;
+  --acc:#0a84ff;--onacc:#fff;--acc-text:#60a5fa;
+  --action:#ff9f0a;--onaction:#1c180e;
+  --sw-on:#30d158;
+  --brand:#3ddc84;--ok:#30d158;
+  --ok-bg:#143521;--ok-fg:#30d158;
+  --warn-bg:#3b2708;--warn-fg:#ff9f0a;
+  --info-bg:#232327;--info-fg:#60a5fa;
+  --dev-ico-bg:#2c2c31;--dev-ico-fg:#3ddc84;
+  --alt-ico-bg:#2c2c31;--alt-ico-fg:#98989f;
+}
+[data-d=socle][data-th=clair]{
+  --bg:#ece3d0;--bar-bg:#f7f1e3;--side-wrap:#f7f1e3;--side-card:#f7f1e3;--main-card:#ece3d0;
+  --card-in:#f7f1e3;--card-bd:1px solid #d6c9ab;
+  --xfer-bg:#e1d6bd;--xfer-bd:1px solid #d6c9ab;--panel-bd:0;
+  --bar-bd:1px solid #d6c9ab;--side-bd:1px solid #d6c9ab;
+  --row-sep:1px solid #d6c9ab;--log-row:#ece3d0;
+  --ctl:#e1d6bd;--ctl-h:#d6c9ab;
+  --hover:#e1d6bd;--sel:#dbcdae;
+  --t:#2b2619;--t2:#5c533d;
+  --acc:#007aff;--onacc:#fff;--acc-text:#005bb5;
+  --action:#d97706;--onaction:#fff;
+  --sw-on:#188c4b;
+  --brand:#188c4b;--ok:#188c4b;
+  --sh:0 20px 50px rgba(0,0,0,.18);
+  --ok-bg:#d6f0de;--ok-fg:#14532d;
+  --warn-bg:#f6e1b5;--warn-fg:#78350f;
+  --info-bg:#e1d6bd;--info-fg:#005bb5;
+  --dev-ico-bg:#e1d6bd;--dev-ico-fg:#188c4b;
+  --alt-ico-bg:#e1d6bd;--alt-ico-fg:#5c533d;
+}
+
+/* ===================== 3. FLAT MAT DESIGN ===================== */
+[data-d=mat]{
+  --rw:12px;--rb:12px;--rb-in:11px;--rc:999px;--rch:999px;--rrow:10px;--rsm:7px;
+  --bar-bd:0;--side-bd:0;--side-wrap:var(--bg);
+}
+[data-d=mat][data-th=sombre]{
+  --bg:#131316;--bar-bg:#131316;--side-card:#232327;--main-card:#1c1c1f;
+  --card-in:#232327;--card-bd:1px solid rgba(255,255,255,.09);
+  --xfer-bg:#2c2c31;--xfer-bd:1px solid rgba(255,255,255,.09);
+  --panel-bd:1px solid rgba(255,255,255,.09);
+  --row-sep:1px solid rgba(255,255,255,.09);
+  --log-row:rgba(255,255,255,.05);
+  --ctl:rgba(255,255,255,.08);--ctl-h:rgba(255,255,255,.13);
+  --hover:rgba(255,255,255,.06);--sel:rgba(255,255,255,.15);
+  --t:#f5f5f7;--t2:rgba(235,235,245,.62);
+  --acc:#0a84ff;--onacc:#fff;--acc-text:#0a84ff;
+  --action:#0a84ff;--onaction:#fff;
+  --sw-on:#30d158;
+  --brand:#3ddc84;--ok:#30d158;
+  --sh:0 18px 50px rgba(0,0,0,.48);
+  --ok-bg:rgba(48,209,88,.18);--ok-fg:#30d158;
+  --warn-bg:rgba(255,159,10,.18);--warn-fg:#ff9f0a;
+  --info-bg:rgba(255,255,255,.09);--info-fg:#f5f5f7;
+  --dev-ico-bg:rgba(255,255,255,.10);--dev-ico-fg:#f5f5f7;
+  --alt-ico-bg:rgba(255,255,255,.10);--alt-ico-fg:#f5f5f7;
+}
+[data-d=mat][data-th=clair]{
+  --bg:#ece3d0;--bar-bg:#ece3d0;--side-card:#f7f1e3;--main-card:#f7f1e3;
+  --card-in:#ece3d0;--card-bd:1px solid rgba(43,38,25,.13);
+  --xfer-bg:#e1d6bd;--xfer-bd:1px solid rgba(43,38,25,.13);
+  --panel-bd:1px solid rgba(43,38,25,.13);
+  --row-sep:1px solid rgba(43,38,25,.12);
+  --log-row:#f7f1e3;
+  --ctl:#e1d6bd;--ctl-h:#d6c9ab;
+  --hover:rgba(43,38,25,.06);--sel:#dbcdae;
+  --t:#2b2619;--t2:#5c533d;
+  --acc:#e78a4e;--onacc:#1c180e;--acc-text:#a8501c;
+  --action:#e78a4e;--onaction:#1c180e;
+  --sw-on:#e78a4e;
+  --brand:#188c4b;--ok:#188c4b;
+  --sh:0 18px 50px rgba(0,0,0,.18);
+  --ok-bg:rgba(24,140,75,.15);--ok-fg:#156d3b;
+  --warn-bg:rgba(180,83,9,.14);--warn-fg:#764b06;
+  --info-bg:#e1d6bd;--info-fg:#2b2619;
+  --dev-ico-bg:#e1d6bd;--dev-ico-fg:#2b2619;
+  --alt-ico-bg:#e1d6bd;--alt-ico-fg:#2b2619;
+}
+</style>
+</head>
+<body>
+<div class="top">
+  <h1><span class="m">m</span>MTP — Maquettes comparatives</h1>
+  <span class="sub">Montage Finder natif (MTP ↔ WebDAV local) pour Huion X50 et appareils Android USB · 3 designs Socle</span>
+</div>
+
+<nav class="tabs" id="tabs">
+  <button data-d="round" class="on">Flat Round</button>
+  <button data-d="socle">Socle standard</button>
+  <button data-d="mat">Flat Mat</button>
+</nav>
+
+<div class="tools" id="tools">
+  <span class="seg" id="seg">
+    <button data-th="sombre" class="on">Sombre</button>
+    <button data-th="clair">Clair sable</button>
+  </span>
+  <label class="rad" for="rr">Arrondis</label>
+  <input class="rad" type="range" id="rr" min="0" max="32" value="20">
+  <output class="rad" id="rrv">20</output>
+  <span class="seg rad" id="presets">
+    <button data-v="0">Carré</button>
+    <button data-v="10">Doux</button>
+    <button data-v="20" class="on">Rond</button>
+    <button data-v="32">Très rond</button>
+  </span>
+</div>
+
+<div class="legend" id="legend"></div>
+
+<div class="stage">
+  <div class="win" id="win" data-d="round" data-th="sombre">
+    <!-- Barre de titre compacte 36px -->
+    <div class="bar">
+      <div class="lights"><i></i><i></i><i></i></div>
+      <div class="brand"><span class="m">m</span>MTP</div>
+      <div class="conn">
+        <span class="dot"></span>
+        <span>Pont WebDAV</span>
+        <b class="mono">127.0.0.1:49152</b>
+        <button class="btn">Actualiser USB</button>
+        <button class="btn ico-only" title="Réglages">⚙</button>
+      </div>
+    </div>
+
+    <!-- Barre latérale -->
+    <div class="side">
+      <div class="side-panel">
+        <div>
+          <div class="h">Appareils USB (MTP)</div>
+          <div class="dev-list">
+            <div class="dev sel">
+              <div class="dev-top">
+                <div class="dev-ico">HX</div>
+                <div class="dev-info">
+                  <div class="dev-name">Huion X50</div>
+                  <div class="dev-sub">Tablette Android · USB 3.2</div>
+                </div>
+              </div>
+              <div class="dev-foot">
+                <span>2 volumes</span>
+                <span class="pill ok">Monté</span>
+              </div>
+            </div>
+
+            <div class="dev alt">
+              <div class="dev-top">
+                <div class="dev-ico">P9</div>
+                <div class="dev-info">
+                  <div class="dev-name">Pixel 9 Pro</div>
+                  <div class="dev-sub">Google · USB 3.2</div>
+                </div>
+              </div>
+              <div class="dev-foot">
+                <span>1 volume</span>
+                <span class="pill wait">Disponible</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div>
+          <div class="h">Actions rapides</div>
+          <div class="quick-grid">
+            <div class="quick sel">Tout monter</div>
+            <div class="quick">Tout éjecter</div>
+            <div class="quick">Ouvrir Finder</div>
+            <div class="quick">Journal</div>
+          </div>
+        </div>
+
+        <div class="bridge">
+          <div class="bridge-title"><span class="dot"></span>Pont MTP ↔ WebDAV</div>
+          <div class="bridge-addr mono">http://127.0.0.1:49152</div>
+          <div class="bridge-sub">1 volume monté · Sans kext ni macFUSE</div>
+          <div class="bridge-actions">
+            <button class="btn">Redémarrer</button>
+            <button class="btn">Arrêter</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Zone principale -->
+    <div class="main-wrap">
+      <div class="main">
+        <!-- En-tête appareil -->
+        <div class="hero">
+          <div class="hero-ico">HX</div>
+          <div class="hero-meta">
+            <div class="hero-title">
+              <h2>Huion X50</h2>
+              <span class="pill ok">Monté dans le Finder</span>
+              <span class="pill info">MTP 1.1</span>
+            </div>
+            <div class="hero-sub">Huion · USB 3.2 Gen 1 · ID 0x256C:0x006D · Aucun débogage USB requis</div>
+          </div>
+          <div class="hero-actions">
+            <button class="btn lg act">Ouvrir dans le Finder</button>
+            <button class="btn lg">Éjecter</button>
+          </div>
+        </div>
+
+        <!-- Volumes MTP -->
+        <div>
+          <div class="h">Volumes de l'appareil</div>
+          <div class="vol-grid">
+            <div class="vol">
+              <div class="vol-top">
+                <div class="vol-name">Stockage interne</div>
+                <span class="pill ok">Monté</span>
+              </div>
+              <div class="vol-path mono">/Volumes/Huion X50</div>
+              <div class="vol-space"><span><b>112 Go</b> utilisés sur 256 Go</span><span>144 Go libres</span></div>
+              <div class="gauge"><i style="width:44%"></i></div>
+              <div class="vol-actions">
+                <button class="btn pri">Ouvrir dans le Finder</button>
+                <button class="btn">Éjecter</button>
+              </div>
+            </div>
+
+            <div class="vol">
+              <div class="vol-top">
+                <div class="vol-name">Carte SD SanDisk</div>
+                <span class="pill muted">Non monté</span>
+              </div>
+              <div class="vol-path muted mono">127.0.0.1:49152/sdcard</div>
+              <div class="vol-space"><span><b>62 Go</b> utilisés sur 128 Go</span><span>66 Go libres</span></div>
+              <div class="gauge"><i style="width:48%"></i></div>
+              <div class="vol-actions">
+                <button class="btn pri">Monter dans le Finder</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Bas : Options + Activité WebDAV -->
+        <div class="bottom-grid">
+          <div class="panel">
+            <div class="h">Comportement pour Huion X50</div>
+            <div class="opt">
+              <div>
+                <div class="opt-t">Montage automatique</div>
+                <div class="opt-s">Monter dès le branchement USB</div>
+              </div>
+              <div class="switch on"></div>
+            </div>
+            <div class="opt">
+              <div>
+                <div class="opt-t">Ouvrir le Finder au montage</div>
+                <div class="opt-s">Afficher le volume automatiquement</div>
+              </div>
+              <div class="switch on"></div>
+            </div>
+            <div class="opt">
+              <div>
+                <div class="opt-t">Afficher les fichiers cachés</div>
+                <div class="opt-s">Exposer les dossiers commençant par « . »</div>
+              </div>
+              <div class="switch"></div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="h">Activité du pont WebDAV · 48 Mo/s</div>
+            <div class="log-list">
+              <div class="log-row">
+                <span class="pill info">Lecture</span>
+                <span class="log-name">Croquis_chapitre_4.CLIP</span>
+                <span class="log-meta">24,6 Mo · En cours</span>
+              </div>
+              <div class="log-row">
+                <span class="pill ok">Écriture</span>
+                <span class="log-name">Palette_aquarelle.PNG</span>
+                <span class="log-meta">3,2 Mo · Il y a 1 min</span>
+              </div>
+              <div class="log-row">
+                <span class="pill ok">Montage</span>
+                <span class="log-name">/Volumes/Huion X50 (NetFS)</span>
+                <span class="log-meta">Il y a 4 min</span>
+              </div>
+              <div class="log-row">
+                <span class="pill muted">USB</span>
+                <span class="log-name">Session MTP ouverte · Huion X50</span>
+                <span class="log-meta">Il y a 4 min</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Pied de fenêtre -->
+        <div class="foot">
+          <span><b>2 appareils</b> détectés · 1 volume monté dans le Finder</span>
+          <span class="right"><b>210 Go</b> libres cumulés sur Huion X50</span>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+const win = document.getElementById('win');
+const rr = document.getElementById('rr');
+const rrv = document.getElementById('rrv');
+const leg = document.getElementById('legend');
+
+const L = {
+  round: 'Flat Round : surfaces mates, arrondis réglables, pastilles pastel, accent bleu pastel en sombre et orange sable en clair.',
+  socle: 'Socle standard : plat, dense, angles 4 px, filets nets, accent bleu et appel principal ambre.',
+  mat: 'Flat Mat : surfaces mates opaques, filets 0,5 px, boutons capsules, accent bleu système (style SOCiALS).'
+};
+
+function setDesign(d) {
+  win.dataset.d = d;
+  document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('on', b.dataset.d === d));
+  document.querySelectorAll('.rad').forEach(el => el.style.display = d === 'round' ? '' : 'none');
+  leg.textContent = L[d];
+}
+
+function setRadius(v) {
+  document.documentElement.style.setProperty('--rr', v);
+  win.style.setProperty('--rr', v);
+  rr.value = v;
+  rrv.textContent = v;
+  document.querySelectorAll('#presets button').forEach(b => b.classList.toggle('on', +b.dataset.v === +v));
+}
+
+document.querySelectorAll('#tabs button').forEach(b => b.onclick = () => setDesign(b.dataset.d));
+rr.oninput = () => setRadius(rr.value);
+document.querySelectorAll('#presets button').forEach(b => b.onclick = () => setRadius(b.dataset.v));
+document.querySelectorAll('#seg button').forEach(b => b.onclick = () => {
+  win.dataset.th = b.dataset.th;
+  document.querySelectorAll('#seg button').forEach(x => x.classList.toggle('on', x === b));
+});
+document.querySelectorAll('.dev').forEach(d => d.onclick = () => {
+  document.querySelectorAll('.dev').forEach(x => x.classList.remove('sel'));
+  d.classList.add('sel');
+});
+document.querySelectorAll('.quick').forEach(q => q.onclick = () => {
+  document.querySelectorAll('.quick').forEach(x => x.classList.remove('sel'));
+  q.classList.add('sel');
+});
+document.querySelectorAll('.switch').forEach(s => s.onclick = () => s.classList.toggle('on'));
+
+setDesign('round');
+</script>
+</body>
+</html>
