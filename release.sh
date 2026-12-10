@@ -11,11 +11,11 @@ if [ ! -x "$NOTARIZE" ]; then
   exit 1
 fi
 
-"$NOTARIZE" "mMTP.app"
-
 VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "mMTP.app/Contents/Info.plist")
 mkdir -p dist
+DIST="$PWD/dist" "$NOTARIZE" "mMTP.app"
+
 ZIP="dist/mMTP-${VERSION}-macOS.zip"
 rm -f "$ZIP"
-/usr/bin/ditto -c -k --keepParent "mMTP.app" "$ZIP"
-echo "Archive prête : $ZIP"
+mv "dist/mMTP.zip" "$ZIP"
+echo "Archive notarisée prête : $ZIP"
