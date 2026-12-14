@@ -262,6 +262,121 @@ final class mMTPTests: XCTestCase {
         XCTAssertEqual(r.readUInt32(), 9)
     }
 
+    func testMTPClientHandlesZLPAndCoalescedResponseAndStaleTxID() throws {
+        final class ScriptedTransport: MTPTransport {
+            var reads: [Data] = []
+            var drained = 0
+            func open() throws {}
+            func close() {}
+            func writeBulk(_ data: Data, timeoutMs: UInt32) throws {}
+            func readBulk(maxLength: Int, timeoutMs: UInt32) throws -> Data {
+                guard !reads.isEmpty else { throw MTPError.timeout }
+                return reads.removeFirst()
+            }
+            func clearStall() {}
+            func resetAndDrain() { drained += 1 }
+        }
+
+        let tr = ScriptedTransport()
+        let client = MTPClient(transport: tr)
+
+        // 1) OpenSession (tx = 1)
+        tr.reads.append(MTPBinaryWriter.makeContainer(type: .response, code: MTPResponseCode.ok.rawValue, transactionID: 1))
+        try client.openSession()
+
+        // 2) GetObject (tx = 2) dont la taille totale vaut exactement 512 octets (12 + 500), suivi d'un ZLP (0 octet) puis Response
+        let payload500 = Data(repeating: 0xAB, count: 500)
+        tr.reads.append(MTPBinaryWriter.makeContainer(type: .data, code: MTPOpCode.getObject.rawValue, transactionID: 2, payload: payload500))
+        tr.reads.append(Data()) // ZLP !
+        tr.reads.append(MTPBinaryWriter.makeContainer(type: .response, code: MTPResponseCode.ok.rawValue, transactionID: 2))
+        let read1 = try client.readObject(handle: 42, offset: 0, length: nil)
+        XCTAssertEqual(read1, payload500)
+
+        // 3) GetObject (tx = 3) avec Data (512 octets) + Response (12 octets) coalescés dans un seul paquet USB (524 octets)
+        let payloadCoalesced = Data(repeating: 0xCD, count: 500)
+        var combined = MTPBinaryWriter.makeContainer(type: .data, code: MTPOpCode.getObject.rawValue, transactionID: 3, payload: payloadCoalesced)
+        combined.append(MTPBinaryWriter.makeContainer(type: .response, code: MTPResponseCode.ok.rawValue, transactionID: 3))
+        tr.reads.append(combined)
+        let read2 = try client.readObject(handle: 43, offset: 0, length: nil)
+        XCTAssertEqual(read2, payloadCoalesced)
+
+        // 4) Paquet résiduel d'une transaction antérieure (tx = 2) suivi de la vraie réponse (tx = 4)
+        let payloadOk = Data("SYNC_OK".utf8)
+        tr.reads.append(MTPBinaryWriter.makeContainer(type: .response, code: MTPResponseCode.ok.rawValue, transactionID: 2)) // stale
+        tr.reads.append(MTPBinaryWriter.makeContainer(type: .data, code: MTPOpCode.getObject.rawValue, transactionID: 4, payload: payloadOk))
+        tr.reads.append(MTPBinaryWriter.makeContainer(type: .response, code: MTPResponseCode.ok.rawValue, transactionID: 4))
+        let read3 = try client.readObject(handle: 44, offset: 0, length: nil)
+        XCTAssertEqual(read3, payloadOk)
+
+        // 5) Garde-fous critiques : deleteObject refuse 0 et 0xFFFFFFFF (suppression totale MTP)
+        XCTAssertThrowsError(try client.deleteObject(handle: 0, storageID: 1, parentHandle: MTPClient.rootParentHandle))
+        XCTAssertThrowsError(try client.deleteObject(handle: MTPClient.rootParentHandle, storageID: 1, parentHandle: MTPClient.rootParentHandle))
+    }
+
+    func testMTPClientRecoversFromHighTxDesyncAndReopen() throws {
+        final class RecoveringTransport: MTPTransport {
+            var reads: [Data] = []
+            var classResets = 0
+            var reopens = 0
+            var requestedReadLengths: [Int] = []
+            func open() throws {}
+            func close() {}
+            func reopen() throws { reopens += 1 }
+            func writeBulk(_ data: Data, timeoutMs: UInt32) throws {}
+            func readBulk(maxLength: Int, timeoutMs: UInt32) throws -> Data {
+                requestedReadLengths.append(maxLength)
+                guard !reads.isEmpty else { throw MTPError.timeout }
+                return reads.removeFirst()
+            }
+            func clearStall() {}
+            func mtpClassReset() { classResets += 1 }
+            func resetAndDrain() {}
+        }
+
+        let tr = RecoveringTransport()
+        let client = MTPClient(transport: tr)
+
+        // 1) OpenSession initial (tx = 1)
+        tr.reads.append(MTPBinaryWriter.makeContainer(type: .response, code: MTPResponseCode.ok.rawValue, transactionID: 1))
+        try client.openSession()
+
+        // 2) Lecture échoue sur paquet corrompu -> déclenche récupération niveau 1 avec paquet résiduel respTx=999 > tx=1
+        tr.reads.append(Data([0x01, 0x00, 0x00, 0x00, 0x03, 0x00, 0x01, 0x20, 0x02, 0x00, 0x00, 0x00])) // totalLen = 1 (invalide)
+        // Récupération niveau 1 : closeSession (tx = 3) timeout/skip, puis openSession (tx = 1) reçoit un vieux paquet tx = 999 puis OK tx = 1
+        tr.reads.append(MTPBinaryWriter.makeContainer(type: .response, code: MTPResponseCode.ok.rawValue, transactionID: 3)) // closeSession
+        tr.reads.append(MTPBinaryWriter.makeContainer(type: .response, code: MTPResponseCode.ok.rawValue, transactionID: 999)) // stale > tx !
+        tr.reads.append(MTPBinaryWriter.makeContainer(type: .response, code: MTPResponseCode.ok.rawValue, transactionID: 1)) // openSession OK
+        // Retry automatique de readObject (tx = 2)
+        let recoveredData = Data("RECOVERED_OK".utf8)
+        tr.reads.append(MTPBinaryWriter.makeContainer(type: .data, code: MTPOpCode.getObject.rawValue, transactionID: 2, payload: recoveredData))
+        tr.reads.append(MTPBinaryWriter.makeContainer(type: .response, code: MTPResponseCode.ok.rawValue, transactionID: 2))
+
+        let out = try client.readObject(handle: 77, offset: 0, length: nil)
+        XCTAssertEqual(out, recoveredData)
+        XCTAssertGreaterThanOrEqual(tr.classResets, 1)
+        // Vérifier que toutes les lectures USB sont alignées sur un multiple de maxPacketIn (512)
+        XCTAssertTrue(tr.requestedReadLengths.allSatisfy { $0 % 512 == 0 })
+    }
+
+    func testWebDAVRefusesPutOverExistingFolder() {
+        let server = WebDAVServer()
+        let mock = MockMTPClient()
+        server.registerShare(WebDAVMountedShare(
+            slug: "huion",
+            storageID: 0x0001_0001,
+            displayName: "Huion X50",
+            client: mock,
+            showHiddenFiles: { false },
+            storageInfo: { mock.storages[0] }
+        ))
+        let authToken = Data("\(server.authUser):\(server.authPass)".utf8).base64EncodedString()
+        let auth: [String: String] = ["authorization": "Basic \(authToken)"]
+
+        let resp = server.processRequest(method: "PUT", rawTarget: "/huion/DCIM", headers: auth, body: Data("oops".utf8))
+        XCTAssertEqual(resp.status, 405)
+        XCTAssertNotNil(mock.objects[10]) // DCIM intact !
+    }
+
     func testVersionCompare() {
         XCTAssertTrue(VersionCompare.isNewer("1.1.0", than: "1.0.0"))
         XCTAssertTrue(VersionCompare.isNewer("v2.0", than: "1.9.9"))

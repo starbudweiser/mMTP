@@ -250,21 +250,19 @@ final class WebDAVServer {
         let isChunked = headers["transfer-encoding"]?.lowercased().contains("chunked") == true
 
         if isChunked {
-            var decoder = ChunkedDecoder()
-            if let body = decoder.append(existingBody) {
+            let chunkedAcc = ChunkedAccumulator()
+            if let body = chunkedAcc.decoder.append(existingBody) {
                 let resp = self.processRequest(method: method, rawTarget: rawTarget, headers: headers, body: body)
-                self.sendResponse(resp, keepAlive: shouldKeepAlive, leftover: decoder.leftover, on: conn)
+                self.sendResponse(resp, keepAlive: shouldKeepAlive, leftover: chunkedAcc.decoder.leftover, on: conn)
             } else {
-                self.readChunkedBody(conn: conn, decoder: decoder) { body, leftover in
+                self.readChunkedBody(conn: conn, acc: chunkedAcc) { body, leftover in
                     let resp = self.processRequest(method: method, rawTarget: rawTarget, headers: headers, body: body)
                     self.sendResponse(resp, keepAlive: shouldKeepAlive, leftover: leftover, on: conn)
                 }
             }
         } else if existingBody.count < contentLength {
-            var prealloc = Data()
-            prealloc.reserveCapacity(min(contentLength, 64 * 1024 * 1024))
-            prealloc.append(existingBody)
-            self.readFixedBody(conn: conn, acc: prealloc, targetLength: contentLength) { body, leftover in
+            let bodyAcc = FixedBodyAccumulator(capacity: min(contentLength, 64 * 1024 * 1024), initial: existingBody)
+            self.readFixedBody(conn: conn, acc: bodyAcc, targetLength: contentLength) { body, leftover in
                 let resp = self.processRequest(method: method, rawTarget: rawTarget, headers: headers, body: body)
                 self.sendResponse(resp, keepAlive: shouldKeepAlive, leftover: leftover, on: conn)
             }
@@ -276,18 +274,42 @@ final class WebDAVServer {
         }
     }
 
-    private func readFixedBody(conn: NWConnection, acc: Data, targetLength: Int, done: @escaping (Data, Data) -> Void) {
+    /// Accumulateur par référence évitant les copies CoW O(N²) de `Data` dans les closures `@escaping` de `NWConnection.receive`.
+    private final class FixedBodyAccumulator {
+        var data: Data
+        init(capacity: Int, initial: Data) {
+            self.data = Data(capacity: capacity)
+            self.data.append(initial)
+        }
+    }
+
+    private final class ChunkedAccumulator {
+        var decoder = ChunkedDecoder()
+    }
+
+    private func readFixedBody(conn: NWConnection, acc: FixedBodyAccumulator, targetLength: Int, done: @escaping (Data, Data) -> Void) {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 262_144) { [weak self] data, _, isComplete, error in
             guard let self else { conn.cancel(); return }
             if error != nil { conn.cancel(); return }
-            var next = acc
-            if let data { next.append(data) }
-            if next.count >= targetLength || isComplete {
-                let body = next.count == targetLength ? next : Data(next.prefix(targetLength))
-                let leftover = targetLength < next.count ? Data(next.dropFirst(targetLength)) : Data()
+            if let data { acc.data.append(data) }
+            if acc.data.count >= targetLength {
+                let body: Data
+                let leftover: Data
+                if acc.data.count == targetLength {
+                    body = acc.data
+                    leftover = Data()
+                } else {
+                    body = Data(acc.data.prefix(targetLength))
+                    leftover = Data(acc.data.dropFirst(targetLength))
+                }
+                acc.data = Data()
                 done(body, leftover)
+            } else if isComplete {
+                // Connexion TCP coupée avant réception complète : annuler plutôt qu'écrire un fichier tronqué
+                acc.data = Data()
+                conn.cancel()
             } else {
-                self.readFixedBody(conn: conn, acc: next, targetLength: targetLength, done: done)
+                self.readFixedBody(conn: conn, acc: acc, targetLength: targetLength, done: done)
             }
         }
     }
@@ -382,17 +404,17 @@ final class WebDAVServer {
         }
     }
 
-    private func readChunkedBody(conn: NWConnection, decoder: ChunkedDecoder, done: @escaping (Data, Data) -> Void) {
-        var dec = decoder
+    private func readChunkedBody(conn: NWConnection, acc: ChunkedAccumulator, done: @escaping (Data, Data) -> Void) {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 262_144) { [weak self] data, _, isComplete, error in
             guard let self else { conn.cancel(); return }
             if error != nil { conn.cancel(); return }
-            if let data, let body = dec.append(data) {
-                done(body, dec.leftover)
+            if let data, let body = acc.decoder.append(data) {
+                done(body, acc.decoder.leftover)
             } else if isComplete {
-                done(dec.finishTruncated(), Data())
+                // Flux chunked interrompu avant le terminateur 0\r\n\r\n : ne pas écrire un fichier tronqué
+                conn.cancel()
             } else {
-                self.readChunkedBody(conn: conn, decoder: dec, done: done)
+                self.readChunkedBody(conn: conn, acc: acc, done: done)
             }
         }
     }
@@ -660,6 +682,11 @@ final class WebDAVServer {
                 }
                 parentHandle = folder.handle
             }
+            // Ne jamais écraser un dossier existant par un PUT fichier
+            if let existing = try share.client.resolvePath(storageID: share.storageID, pathComponents: relComponents),
+               existing.isFolder {
+                return HTTPResponse(status: 405, reason: "Method Not Allowed")
+            }
             _ = try share.client.writeFile(storageID: share.storageID, parentHandle: parentHandle, name: filename, data: body)
             onActivity?(.write, filename, ByteFormatter.format(UInt64(body.count)), body.count)
             return HTTPResponse(status: 201, reason: "Created")
@@ -696,6 +723,7 @@ final class WebDAVServer {
     }
 
     private func handleDelete(share: WebDAVMountedShare, relComponents: [String]) -> HTTPResponse {
+        guard !relComponents.isEmpty else { return HTTPResponse(status: 403, reason: "Forbidden") }
         do {
             guard let target = try share.client.resolvePath(storageID: share.storageID, pathComponents: relComponents) else {
                 return HTTPResponse(status: 404, reason: "Not Found")

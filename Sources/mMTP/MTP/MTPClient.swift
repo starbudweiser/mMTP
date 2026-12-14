@@ -247,6 +247,7 @@ final class MTPClient: MTPClientProtocol {
     private let lock = NSRecursiveLock()
     private var nextTxID: UInt32 = 1
     private var sessionOpen = false
+    private var sessionDesynced = false
 
     private struct CacheKey: Hashable {
         let storageID: UInt32
@@ -271,12 +272,30 @@ final class MTPClient: MTPClientProtocol {
     func openSession() throws {
         lock.lock(); defer { lock.unlock() }
         try transport.open()
+        transport.resetAndDrain()
         nextTxID = 1
-        let (code, _, _) = try transaction(.openSession, params: [1])
-        if code == MTPResponseCode.ok.rawValue || code == MTPResponseCode.sessionAlreadyOpen.rawValue {
-            sessionOpen = true
-        } else {
+        do {
+            let (code, _, _) = try rawTransaction(.openSession, params: [1], allowSkipAnyStaleTx: true)
+            if code == MTPResponseCode.ok.rawValue || code == MTPResponseCode.sessionAlreadyOpen.rawValue {
+                sessionOpen = true
+                sessionDesynced = false
+                return
+            }
             throw MTPError.protocolError(code)
+        } catch {
+            // Si une ancienne session USB était bloquée, envoyer un reset classe MTP, purger et réessayer
+            transport.mtpClassReset()
+            transport.resetAndDrain()
+            _ = try? rawTransaction(.closeSession, params: [], allowSkipAnyStaleTx: true)
+            transport.resetAndDrain()
+            nextTxID = 1
+            let (code, _, _) = try rawTransaction(.openSession, params: [1], allowSkipAnyStaleTx: true)
+            if code == MTPResponseCode.ok.rawValue || code == MTPResponseCode.sessionAlreadyOpen.rawValue {
+                sessionOpen = true
+                sessionDesynced = false
+            } else {
+                throw MTPError.protocolError(code)
+            }
         }
     }
 
@@ -286,26 +305,74 @@ final class MTPClient: MTPClientProtocol {
             _ = try? transaction(.closeSession, params: [])
             sessionOpen = false
         }
+        sessionDesynced = false
         dirCache.removeAll()
         transport.close()
     }
 
-    func listStorages() throws -> [MTPStorageInfo] {
-        lock.lock(); defer { lock.unlock() }
-        let (code, data, _) = try transaction(.getStorageIDs, params: [])
-        guard code == MTPResponseCode.ok.rawValue else {
-            if code == MTPResponseCode.accessDenied.rawValue { throw MTPError.permissionDenied }
+    private func recoverSessionIfNeeded() throws {
+        guard sessionDesynced else { return }
+        dirCache.removeAll()
+
+        // Niveau 1 : reset classe MTP (0x66) + purge FIFO + réouverture de session
+        if trySoftRecovery() {
+            return
+        }
+
+        // Niveau 2 : réouverture complète de l'interface USB IOKit (sans perdre le montage Finder)
+        try transport.reopen()
+        sessionOpen = false
+        sessionDesynced = false
+        nextTxID = 1
+        let (code, _, _) = try rawTransaction(.openSession, params: [1], allowSkipAnyStaleTx: true)
+        if code == MTPResponseCode.ok.rawValue || code == MTPResponseCode.sessionAlreadyOpen.rawValue {
+            sessionOpen = true
+            sessionDesynced = false
+        } else {
+            sessionDesynced = true
             throw MTPError.protocolError(code)
         }
-        var reader = MTPBinaryReader(data: data)
-        let ids = reader.readUInt32Array()
-        var storages: [MTPStorageInfo] = []
-        for sid in ids {
-            if let info = try? getStorageInfo(storageID: sid) {
-                storages.append(info)
-            }
+    }
+
+    private func trySoftRecovery() -> Bool {
+        transport.resetAndDrain()
+        transport.mtpClassReset()
+        usleep(100_000)
+        transport.resetAndDrain()
+        sessionDesynced = false
+        if sessionOpen {
+            _ = try? rawTransaction(.closeSession, params: [], allowSkipAnyStaleTx: true)
+            transport.resetAndDrain()
         }
-        return storages
+        nextTxID = 1
+        if let (code, _, _) = try? rawTransaction(.openSession, params: [1], allowSkipAnyStaleTx: true),
+           code == MTPResponseCode.ok.rawValue || code == MTPResponseCode.sessionAlreadyOpen.rawValue {
+            sessionOpen = true
+            sessionDesynced = false
+            return true
+        }
+        sessionDesynced = true
+        return false
+    }
+
+    func listStorages() throws -> [MTPStorageInfo] {
+        lock.lock(); defer { lock.unlock() }
+        return try withReadRecovery {
+            let (code, data, _) = try transaction(.getStorageIDs, params: [])
+            guard code == MTPResponseCode.ok.rawValue else {
+                if code == MTPResponseCode.accessDenied.rawValue { throw MTPError.permissionDenied }
+                throw MTPError.protocolError(code)
+            }
+            var reader = MTPBinaryReader(data: data)
+            let ids = reader.readUInt32Array()
+            var storages: [MTPStorageInfo] = []
+            for sid in ids {
+                if let info = try? getStorageInfo(storageID: sid) {
+                    storages.append(info)
+                }
+            }
+            return storages
+        }
     }
 
     private func getStorageInfo(storageID: UInt32) throws -> MTPStorageInfo {
@@ -335,25 +402,31 @@ final class MTPClient: MTPClientProtocol {
     func listChildren(storageID: UInt32, parentHandle: UInt32) throws -> [MTPObjectInfo] {
         lock.lock(); defer { lock.unlock() }
         let key = CacheKey(storageID: storageID, parentHandle: parentHandle)
-        if let cached = dirCache[key], Date().timeIntervalSince(cached.fetchedAt) < cacheTTL {
+        if !sessionDesynced, let cached = dirCache[key], Date().timeIntervalSince(cached.fetchedAt) < cacheTTL {
             return cached.items
         }
-        let (code, data, _) = try transaction(.getObjectHandles, params: [storageID, 0, parentHandle])
-        guard code == MTPResponseCode.ok.rawValue else {
-            throw MTPError.protocolError(code)
-        }
-        var r = MTPBinaryReader(data: data)
-        let handles = r.readUInt32Array()
-        var items: [MTPObjectInfo] = []
-        items.reserveCapacity(handles.count)
-        for h in handles {
-            if let info = try? getObjectInfo(handle: h, fallbackStorage: storageID, fallbackParent: parentHandle) {
-                items.append(info)
+        return try withReadRecovery {
+            let (code, data, _) = try transaction(.getObjectHandles, params: [storageID, 0, parentHandle])
+            guard code == MTPResponseCode.ok.rawValue else {
+                throw MTPError.protocolError(code)
             }
+            var r = MTPBinaryReader(data: data)
+            let handles = r.readUInt32Array()
+            var items: [MTPObjectInfo] = []
+            items.reserveCapacity(handles.count)
+            for h in handles {
+                do {
+                    let info = try getObjectInfo(handle: h, fallbackStorage: storageID, fallbackParent: parentHandle)
+                    items.append(info)
+                } catch MTPError.protocolError(let pcode) where pcode == MTPResponseCode.invalidObjectHandle.rawValue {
+                    // Objet disparu entre GetObjectHandles et GetObjectInfo : ignorer uniquement ce handle
+                    continue
+                }
+            }
+            dirCache[key] = CacheEntry(items: items, fetchedAt: Date())
+            pruneDirCacheIfNeeded()
+            return items
         }
-        dirCache[key] = CacheEntry(items: items, fetchedAt: Date())
-        pruneDirCacheIfNeeded()
-        return items
     }
 
     private func getObjectInfo(handle: UInt32, fallbackStorage: UInt32, fallbackParent: UInt32) throws -> MTPObjectInfo {
@@ -427,26 +500,44 @@ final class MTPClient: MTPClientProtocol {
 
     func readObject(handle: UInt32, offset: UInt64, length: UInt64?) throws -> Data {
         lock.lock(); defer { lock.unlock() }
-        if offset == 0 && length == nil {
-            let (code, data, _) = try transaction(.getObject, params: [handle])
-            guard code == MTPResponseCode.ok.rawValue else { throw MTPError.protocolError(code) }
-            return data
+        return try withReadRecovery {
+            if offset == 0 && length == nil {
+                let (code, data, _) = try transaction(.getObject, params: [handle])
+                guard code == MTPResponseCode.ok.rawValue else { throw MTPError.protocolError(code) }
+                return data
+            }
+            let maxBytes = UInt32(min(length ?? UInt64(UInt32.max), UInt64(16 * 1024 * 1024)))
+            let (code, data, _) = try transaction(.getPartialObject, params: [handle, UInt32(clamping: offset), maxBytes])
+            if code == MTPResponseCode.ok.rawValue {
+                return data
+            }
+            // Fallback GetObject complet si GetPartialObject non supporté
+            let (fullCode, fullData, _) = try transaction(.getObject, params: [handle])
+            guard fullCode == MTPResponseCode.ok.rawValue else { throw MTPError.protocolError(fullCode) }
+            let start = Int(min(offset, UInt64(fullData.count)))
+            let end = length.map { min(fullData.count, start + Int($0)) } ?? fullData.count
+            return Data(fullData[start..<end])
         }
-        let maxBytes = UInt32(min(length ?? UInt64(UInt32.max), UInt64(16 * 1024 * 1024)))
-        let (code, data, _) = try transaction(.getPartialObject, params: [handle, UInt32(clamping: offset), maxBytes])
-        if code == MTPResponseCode.ok.rawValue {
-            return data
-        }
-        // Fallback GetObject complet si GetPartialObject non supporté
-        let (fullCode, fullData, _) = try transaction(.getObject, params: [handle])
-        guard fullCode == MTPResponseCode.ok.rawValue else { throw MTPError.protocolError(fullCode) }
-        let start = Int(min(offset, UInt64(fullData.count)))
-        let end = length.map { min(fullData.count, start + Int($0)) } ?? fullData.count
-        return Data(fullData[start..<end])
     }
 
     func createFolder(storageID: UInt32, parentHandle: UInt32, name: String) throws -> MTPObjectInfo {
         lock.lock(); defer { lock.unlock() }
+        try recoverSessionIfNeeded()
+        do {
+            return try createFolderOnce(storageID: storageID, parentHandle: parentHandle, name: name)
+        } catch {
+            guard sessionDesynced else { throw error }
+            try recoverSessionIfNeeded()
+            let normalizedName = name.precomposedStringWithCanonicalMapping
+            if let existing = try? listChildren(storageID: storageID, parentHandle: parentHandle)
+                .first(where: { $0.filename == normalizedName && $0.isFolder }) {
+                return existing
+            }
+            return try createFolderOnce(storageID: storageID, parentHandle: parentHandle, name: name)
+        }
+    }
+
+    private func createFolderOnce(storageID: UInt32, parentHandle: UInt32, name: String) throws -> MTPObjectInfo {
         let normalizedName = name.precomposedStringWithCanonicalMapping
         let parentParam = parentHandle == Self.rootParentHandle ? 0 : parentHandle
         let objInfo = MTPBinaryWriter.makeObjectInfo(
@@ -457,8 +548,13 @@ final class MTPClient: MTPClientProtocol {
             filename: normalizedName
         )
         let (code, _, respParams) = try transaction(.sendObjectInfo, params: [storageID, parentParam], sendData: objInfo)
-        guard code == MTPResponseCode.ok.rawValue, let newHandle = respParams.dropFirst(2).first ?? respParams.last else {
+        guard code == MTPResponseCode.ok.rawValue,
+              respParams.count >= 3 else {
             throw MTPError.protocolError(code)
+        }
+        let newHandle = respParams[2]
+        guard newHandle != 0, newHandle != Self.rootParentHandle, newHandle != parentHandle else {
+            throw MTPError.invalidResponse
         }
         let created = MTPObjectInfo(
             handle: newHandle,
@@ -476,10 +572,24 @@ final class MTPClient: MTPClientProtocol {
 
     func writeFile(storageID: UInt32, parentHandle: UInt32, name: String, data: Data) throws -> MTPObjectInfo {
         lock.lock(); defer { lock.unlock() }
+        try recoverSessionIfNeeded()
+        do {
+            return try writeFileOnce(storageID: storageID, parentHandle: parentHandle, name: name, data: data)
+        } catch {
+            guard sessionDesynced else { throw error }
+            try recoverSessionIfNeeded()
+            return try writeFileOnce(storageID: storageID, parentHandle: parentHandle, name: name, data: data)
+        }
+    }
+
+    private func writeFileOnce(storageID: UInt32, parentHandle: UInt32, name: String, data: Data) throws -> MTPObjectInfo {
         let normalizedName = name.precomposedStringWithCanonicalMapping
-        // Supprimer l'existant si déjà présent (comportement PUT WebDAV)
+        // Supprimer l'existant si déjà présent (comportement PUT WebDAV), JAMAIS un dossier
         if let existing = try listChildren(storageID: storageID, parentHandle: parentHandle).first(where: { $0.filename == normalizedName }) {
-            try? deleteObject(handle: existing.handle, storageID: storageID, parentHandle: parentHandle)
+            guard !existing.isFolder else {
+                throw MTPError.protocolError(MTPResponseCode.accessDenied.rawValue)
+            }
+            try deleteObject(handle: existing.handle, storageID: storageID, parentHandle: parentHandle)
         }
         let parentParam = parentHandle == Self.rootParentHandle ? 0 : parentHandle
         let objInfo = MTPBinaryWriter.makeObjectInfo(
@@ -490,8 +600,13 @@ final class MTPClient: MTPClientProtocol {
             filename: normalizedName
         )
         let (infoCode, _, respParams) = try transaction(.sendObjectInfo, params: [storageID, parentParam], sendData: objInfo)
-        guard infoCode == MTPResponseCode.ok.rawValue, let newHandle = respParams.dropFirst(2).first ?? respParams.last else {
+        guard infoCode == MTPResponseCode.ok.rawValue,
+              respParams.count >= 3 else {
             throw MTPError.protocolError(infoCode)
+        }
+        let newHandle = respParams[2]
+        guard newHandle != 0, newHandle != Self.rootParentHandle, newHandle != parentHandle else {
+            throw MTPError.invalidResponse
         }
         let (sendCode, _, _) = try transaction(.sendObject, params: [], sendData: data)
         guard sendCode == MTPResponseCode.ok.rawValue else {
@@ -513,6 +628,11 @@ final class MTPClient: MTPClientProtocol {
 
     func deleteObject(handle: UInt32, storageID: UInt32, parentHandle: UInt32) throws {
         lock.lock(); defer { lock.unlock() }
+        // Garde-fou critique : en PTP/MTP 0xFFFFFFFF supprime TOUT le stockage, 0 est invalide
+        guard handle != 0 && handle != Self.rootParentHandle else {
+            throw MTPError.invalidResponse
+        }
+        try recoverSessionIfNeeded()
         let (code, _, _) = try transaction(.deleteObject, params: [handle, 0])
         guard code == MTPResponseCode.ok.rawValue else { throw MTPError.protocolError(code) }
         let key = CacheKey(storageID: storageID, parentHandle: parentHandle)
@@ -526,6 +646,10 @@ final class MTPClient: MTPClientProtocol {
 
     func renameOrMoveObject(handle: UInt32, storageID: UInt32, oldParent: UInt32, newParent: UInt32, newName: String) throws {
         lock.lock(); defer { lock.unlock() }
+        guard handle != 0 && handle != Self.rootParentHandle else {
+            throw MTPError.invalidResponse
+        }
+        try recoverSessionIfNeeded()
         let normalizedName = newName.precomposedStringWithCanonicalMapping
         if oldParent != newParent {
             let destParam = newParent == Self.rootParentHandle ? 0 : newParent
@@ -574,12 +698,39 @@ final class MTPClient: MTPClientProtocol {
         }
     }
 
-    // MARK: - Transaction PTP/MTP
+    // MARK: - Transaction PTP/MTP (tolérant ZLP, paquets coalescés et contrôle strict txID)
+
+    /// Réessaie une fois les opérations de lecture idempotentes après reconnexion automatique en cas de désynchronisation USB.
+    private func withReadRecovery<T>(_ body: () throws -> T) throws -> T {
+        try recoverSessionIfNeeded()
+        do {
+            return try body()
+        } catch {
+            guard sessionDesynced else { throw error }
+            try recoverSessionIfNeeded()
+            return try body()
+        }
+    }
 
     private func transaction(_ op: MTPOpCode, params: [UInt32], sendData: Data? = nil) throws -> (UInt16, Data, [UInt32]) {
+        if op != .openSession && op != .closeSession {
+            try recoverSessionIfNeeded()
+        }
+        return try rawTransaction(op, params: params, sendData: sendData)
+    }
+
+    private func rawTransaction(
+        _ op: MTPOpCode,
+        params: [UInt32],
+        sendData: Data? = nil,
+        allowSkipAnyStaleTx: Bool = false
+    ) throws -> (UInt16, Data, [UInt32]) {
         let tx = nextTxID
         nextTxID &+= 1
         if nextTxID == 0 { nextTxID = 1 }
+
+        let readTimeoutMs: UInt32 = (op == .sendObject) ? 90_000 : 30_000
+        let maxPkt = max(512, Int(transport.maxPacketIn))
 
         let cmd = MTPBinaryWriter.makeCommand(op, transactionID: tx, params: params)
         do {
@@ -594,51 +745,111 @@ final class MTPClient: MTPClientProtocol {
                 try transport.writeBulkContainer(header: header, payload: sendData, timeoutMs: 30_000)
             }
         } catch {
-            transport.clearStall()
+            sessionDesynced = true
+            transport.resetAndDrain()
             throw error
         }
 
         var responseData = Data()
-        while true {
-            let first = try transport.readBulk(maxLength: 65_536, timeoutMs: 30_000)
-            guard first.count >= 12 else { throw MTPError.invalidResponse }
-            var r = MTPBinaryReader(data: first)
-            let totalLen = Int(r.readUInt32() ?? 0)
-            let typeRaw = r.readUInt16() ?? 0
-            let code = r.readUInt16() ?? 0
-            _ = r.readUInt32() // txID
-            guard totalLen >= 12, totalLen <= 512 * 1024 * 1024 else { throw MTPError.invalidResponse }
+        var pendingIn = Data()
+        var emptyReads = 0
+        var stalePackets = 0
+        let maxStalePackets = allowSkipAnyStaleTx ? 16 : 4
 
-            let expectedPayload = totalLen - 12
-            if typeRaw == MTPContainerType.data.rawValue {
+        func readNextContainerChunk() throws -> Data {
+            if !pendingIn.isEmpty {
+                let buf = pendingIn
+                pendingIn = Data()
+                return buf
+            }
+            return try transport.readBulk(maxLength: 65_536, timeoutMs: readTimeoutMs)
+        }
+
+        do {
+            while true {
+                var first = try readNextContainerChunk()
+                if first.isEmpty {
+                    // ZLP (Zero-Length Packet) émis par Android après un conteneur Data multiple exact de maxPacketIn (512/1024 o)
+                    emptyReads += 1
+                    if emptyReads > 4 { throw MTPError.invalidResponse }
+                    continue
+                }
+                emptyReads = 0
+
+                while first.count < 12 {
+                    let more = try transport.readBulk(maxLength: 65_536, timeoutMs: readTimeoutMs)
+                    if more.isEmpty { throw MTPError.invalidResponse }
+                    first.append(more)
+                }
+                var r = MTPBinaryReader(data: first)
+                let totalLen = Int(r.readUInt32() ?? 0)
+                let typeRaw = r.readUInt16() ?? 0
+                let code = r.readUInt16() ?? 0
+                let respTx = r.readUInt32() ?? 0
+                guard totalLen >= 12, totalLen <= Int(UInt32.max) else { throw MTPError.invalidResponse }
+
+                let expectedPayload = totalLen - 12
+
+                // Lire l'intégralité du conteneur courant et conserver tout surplus (ex. Data + Response coalescés)
                 var payload = Data()
-                payload.reserveCapacity(min(expectedPayload, 64 * 1024 * 1024))
+                if expectedPayload > 0 {
+                    payload.reserveCapacity(min(expectedPayload, 64 * 1024 * 1024))
+                }
                 if first.count > 12 {
-                    payload.append(first[12..<min(first.count, totalLen)])
+                    let takeEnd = min(first.count, totalLen)
+                    payload.append(first[12..<takeEnd])
+                }
+                if first.count > totalLen {
+                    pendingIn = Data(first[totalLen..<first.count])
                 }
                 while payload.count < expectedPayload {
                     let remaining = expectedPayload - payload.count
-                    let chunk = try transport.readBulk(maxLength: min(remaining, 262_144), timeoutMs: 30_000)
-                    if chunk.isEmpty { break }
-                    payload.append(chunk)
+                    // Toujours aligner maxLength sur un multiple de maxPacketIn (512/1024 o) pour éviter kIOReturnOverrun sous IOKit XHCI
+                    let rawWant = min(remaining, 262_144)
+                    let alignedWant = ((rawWant + maxPkt - 1) / maxPkt) * maxPkt
+                    let chunk = try transport.readBulk(maxLength: alignedWant, timeoutMs: readTimeoutMs)
+                    if chunk.isEmpty {
+                        throw MTPError.protocolError(MTPResponseCode.incompleteTransfer.rawValue)
+                    }
+                    if chunk.count > remaining {
+                        payload.append(chunk[0..<remaining])
+                        pendingIn = Data(chunk[remaining..<chunk.count])
+                    } else {
+                        payload.append(chunk)
+                    }
                 }
-                responseData = payload
-                continue
-            }
-            if typeRaw == MTPContainerType.response.rawValue {
-                var packet = first
-                while packet.count < totalLen {
-                    let remaining = totalLen - packet.count
-                    let chunk = try transport.readBulk(maxLength: min(remaining, 65_536), timeoutMs: 30_000)
-                    if chunk.isEmpty { break }
-                    packet.append(chunk)
+
+                // Ignorer les événements asynchrones éventuels
+                if typeRaw == MTPContainerType.event.rawValue {
+                    continue
                 }
-                var pr = MTPBinaryReader(data: Data(packet.dropFirst(12)))
-                var respParams: [UInt32] = []
-                while let p = pr.readUInt32() { respParams.append(p) }
-                return (code, responseData, respParams)
+
+                // Vérification stricte de l'ID de transaction (évite tout décalage de phase silencieux)
+                if respTx != tx {
+                    if (allowSkipAnyStaleTx || respTx < tx) && stalePackets < maxStalePackets {
+                        stalePackets += 1
+                        continue
+                    }
+                    throw MTPError.invalidResponse
+                }
+
+                if typeRaw == MTPContainerType.data.rawValue {
+                    responseData = payload
+                    continue
+                }
+                if typeRaw == MTPContainerType.response.rawValue {
+                    var pr = MTPBinaryReader(data: payload)
+                    var respParams: [UInt32] = []
+                    while let p = pr.readUInt32() { respParams.append(p) }
+                    return (code, responseData, respParams)
+                }
+                throw MTPError.invalidResponse
             }
-            throw MTPError.invalidResponse
+        } catch {
+            sessionDesynced = true
+            dirCache.removeAll()
+            transport.resetAndDrain()
+            throw error
         }
     }
 }

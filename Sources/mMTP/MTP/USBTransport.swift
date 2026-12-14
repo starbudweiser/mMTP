@@ -4,20 +4,37 @@ import IOKit.usb
 
 /// Transport bas niveau USB Bulk IN/OUT via IOKit (sans kext ni libusb externe).
 protocol MTPTransport: AnyObject {
+    var maxPacketIn: UInt16 { get }
     func open() throws
     func close()
+    func reopen() throws
     func writeBulk(_ data: Data, timeoutMs: UInt32) throws
     func writeBulkContainer(header: Data, payload: Data, timeoutMs: UInt32) throws
     func readBulk(maxLength: Int, timeoutMs: UInt32) throws -> Data
     func clearStall()
+    func mtpClassReset()
+    func resetAndDrain()
 }
 
 extension MTPTransport {
+    var maxPacketIn: UInt16 { 512 }
+
+    func reopen() throws {
+        close()
+        try open()
+    }
+
     func writeBulkContainer(header: Data, payload: Data, timeoutMs: UInt32) throws {
         var combined = Data(capacity: header.count + payload.count)
         combined.append(header)
         combined.append(payload)
         try writeBulk(combined, timeoutMs: timeoutMs)
+    }
+
+    func mtpClassReset() {}
+
+    func resetAndDrain() {
+        clearStall()
     }
 }
 
@@ -59,6 +76,8 @@ final class IOKitUSBTransport: MTPTransport {
     private var interfaceInterface: UnsafeMutablePointer<UnsafeMutablePointer<IOUSBInterfaceInterface300>?>?
     private var pipeIn: UInt8 = 0
     private var pipeOut: UInt8 = 0
+    private var interfaceNumber: UInt8 = 0
+    private(set) var maxPacketIn: UInt16 = 512
     private var maxPacketOut: UInt16 = 512
     private var isOpen = false
 
@@ -195,6 +214,7 @@ final class IOKitUSBTransport: MTPTransport {
 
         var foundIn: UInt8 = 0
         var foundOut: UInt8 = 0
+        var foundMaxIn: UInt16 = 512
         var foundMaxOut: UInt16 = 512
 
         if numEndpoints > 0 {
@@ -208,6 +228,7 @@ final class IOKitUSBTransport: MTPTransport {
                     if ttype == UInt8(kUSBBulk) {
                         if dir == UInt8(kUSBIn) && foundIn == 0 {
                             foundIn = pipeRef
+                            foundMaxIn = maxPkt > 0 ? maxPkt : 512
                         } else if dir == UInt8(kUSBOut) && foundOut == 0 {
                             foundOut = pipeRef
                             foundMaxOut = maxPkt > 0 ? maxPkt : 512
@@ -223,9 +244,13 @@ final class IOKitUSBTransport: MTPTransport {
             return false
         }
 
+        var ifNum: UInt8 = 0
+        _ = vtable.GetInterfaceNumber(intf, &ifNum)
         self.interfaceInterface = intf
+        self.interfaceNumber = ifNum
         self.pipeIn = foundIn
         self.pipeOut = foundOut
+        self.maxPacketIn = foundMaxIn
         self.maxPacketOut = foundMaxOut
         return true
     }
@@ -244,12 +269,21 @@ final class IOKitUSBTransport: MTPTransport {
         deviceInterface = nil
     }
 
-    func writeBulk(_ data: Data, timeoutMs: UInt32 = 15_000) throws {
+    func reopen() throws {
+        close()
+        usleep(200_000) // 200 ms pour laisser le contrôleur USB/Android réinitialiser ses pipes
+        try open()
+        mtpClassReset()
+        usleep(100_000)
+        resetAndDrain()
+    }
+
+    func writeBulk(_ data: Data, timeoutMs: UInt32 = 30_000) throws {
         guard isOpen, let intf = interfaceInterface, let vtable = intf.pointee?.pointee else {
             throw MTPError.disconnected
         }
         let totalCount = data.count
-        let chunkLimit = 1024 * 1024 // 1 Mo par transfert IOKit (fiable pour les fichiers de 50-500 Mo sur USB 2.0)
+        let chunkLimit = 65_536 // 64 Ko : aligné sur les buffers DMA USB 2.0 / Android f_mtp
         var offset = 0
 
         try data.withUnsafeBytes { rawBuf in
@@ -257,7 +291,7 @@ final class IOKitUSBTransport: MTPTransport {
             while offset < totalCount {
                 let len = min(chunkLimit, totalCount - offset)
                 let ptr = UnsafeMutableRawPointer(mutating: base.advanced(by: offset))
-                let kr = vtable.WritePipeTO(intf, pipeOut, ptr, UInt32(len), timeoutMs, max(timeoutMs, 30_000))
+                let kr = vtable.WritePipeTO(intf, pipeOut, ptr, UInt32(len), timeoutMs, max(timeoutMs, 60_000))
                 if kr == kUSBTimeoutReturn { throw MTPError.timeout }
                 if kr != KERN_SUCCESS { throw MTPError.usbError(kr) }
                 offset += len
@@ -272,8 +306,8 @@ final class IOKitUSBTransport: MTPTransport {
     }
 
     /// Envoie un conteneur MTP (en-tête 12 octets + charge utile) sans dupliquer les gros fichiers en RAM.
-    /// Le premier bloc de 1 Mo combine l'en-tête et le début du payload pour respecter l'alignement USB Bulk (512/1024 octets),
-    /// puis le reste est envoyé directement depuis le buffer source par tranches de 1 Mo.
+    /// Le premier bloc de 64 Ko combine l'en-tête et le début du payload pour respecter l'alignement USB Bulk (512/1024 octets),
+    /// puis le reste est envoyé directement depuis le buffer source par tranches de 64 Ko.
     func writeBulkContainer(header: Data, payload: Data, timeoutMs: UInt32 = 30_000) throws {
         guard isOpen, let intf = interfaceInterface, let vtable = intf.pointee?.pointee else {
             throw MTPError.disconnected
@@ -283,7 +317,7 @@ final class IOKitUSBTransport: MTPTransport {
             return
         }
 
-        let chunkLimit = 1024 * 1024 // multiple exact de 512 et 1024 octets
+        let chunkLimit = 65_536 // 64 Ko : multiple exact de 512 et 1024 octets, stable sur USB 2.0 Android/MediaTek
         let totalCount = header.count + payload.count
         let firstPayloadCount = min(payload.count, max(0, chunkLimit - header.count))
 
@@ -294,7 +328,7 @@ final class IOKitUSBTransport: MTPTransport {
         try firstChunk.withUnsafeBytes { rawBuf in
             guard let base = rawBuf.baseAddress else { return }
             let ptr = UnsafeMutableRawPointer(mutating: base)
-            let kr = vtable.WritePipeTO(intf, pipeOut, ptr, UInt32(firstChunk.count), timeoutMs, max(timeoutMs, 30_000))
+            let kr = vtable.WritePipeTO(intf, pipeOut, ptr, UInt32(firstChunk.count), timeoutMs, max(timeoutMs, 60_000))
             if kr == kUSBTimeoutReturn { throw MTPError.timeout }
             if kr != KERN_SUCCESS { throw MTPError.usbError(kr) }
         }
@@ -306,7 +340,7 @@ final class IOKitUSBTransport: MTPTransport {
                 while payloadOffset < payload.count {
                     let len = min(chunkLimit, payload.count - payloadOffset)
                     let ptr = UnsafeMutableRawPointer(mutating: base.advanced(by: payloadOffset))
-                    let kr = vtable.WritePipeTO(intf, pipeOut, ptr, UInt32(len), timeoutMs, max(timeoutMs, 30_000))
+                    let kr = vtable.WritePipeTO(intf, pipeOut, ptr, UInt32(len), timeoutMs, max(timeoutMs, 60_000))
                     if kr == kUSBTimeoutReturn { throw MTPError.timeout }
                     if kr != KERN_SUCCESS { throw MTPError.usbError(kr) }
                     payloadOffset += len
@@ -339,6 +373,39 @@ final class IOKitUSBTransport: MTPTransport {
         guard let intf = interfaceInterface, let vtable = intf.pointee?.pointee else { return }
         _ = vtable.ClearPipeStallBothEnds(intf, pipeIn)
         _ = vtable.ClearPipeStallBothEnds(intf, pipeOut)
+    }
+
+    /// Envoie la requête de contrôle USB Still Image / MTP Class-Specific Device Reset (bRequest = 0x66).
+    /// Réinitialise la machine d'état MTP côté Android sans déconnecter le périphérique USB.
+    func mtpClassReset() {
+        guard isOpen, let intf = interfaceInterface, let vtable = intf.pointee?.pointee else { return }
+        var req = IOUSBDevRequestTO(
+            bmRequestType: 0x21, // Host-to-device | Class | Interface
+            bRequest: 0x66,      // PTP/MTP Device Reset
+            wValue: 0,
+            wIndex: UInt16(interfaceNumber),
+            wLength: 0,
+            pData: nil,
+            wLenDone: 0,
+            noDataTimeout: 2_000,
+            completionTimeout: 2_000
+        )
+        _ = vtable.ControlRequestTO(intf, 0, &req)
+    }
+
+    /// Réinitialise les pipes Bulk et purge les paquets résiduels en attente dans le FIFO IN de l'appareil.
+    func resetAndDrain() {
+        clearStall()
+        guard isOpen, let intf = interfaceInterface, let vtable = intf.pointee?.pointee else { return }
+        var scratch = [UInt8](repeating: 0, count: 65_536)
+        for _ in 0..<32 {
+            var size = UInt32(scratch.count)
+            let kr = scratch.withUnsafeMutableBytes { buf in
+                vtable.ReadPipeTO(intf, pipeIn, buf.baseAddress, &size, 80, 80)
+            }
+            if kr != KERN_SUCCESS || size == 0 { break }
+        }
+        clearStall()
     }
 
     private func findUSBDeviceService(locationID: UInt32) throws -> io_service_t {
