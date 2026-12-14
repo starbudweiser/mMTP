@@ -11,7 +11,7 @@ protocol MTPClientProtocol: AnyObject {
     func createFolder(storageID: UInt32, parentHandle: UInt32, name: String) throws -> MTPObjectInfo
     func writeFile(storageID: UInt32, parentHandle: UInt32, name: String, data: Data) throws -> MTPObjectInfo
     func deleteObject(handle: UInt32, storageID: UInt32, parentHandle: UInt32) throws
-    func renameOrMoveObject(handle: UInt32, storageID: UInt32, oldParent: UInt32, newParent: UInt32, newName: String) throws
+    func renameOrMoveObject(handle: UInt32, storageID: UInt32, oldParent: UInt32, newParent: UInt32, oldName: String, newName: String, isFolder: Bool) throws
     func invalidateCache(storageID: UInt32?)
 }
 
@@ -644,24 +644,83 @@ final class MTPClient: MTPClientProtocol {
         dirCache.removeValue(forKey: CacheKey(storageID: storageID, parentHandle: handle))
     }
 
-    func renameOrMoveObject(handle: UInt32, storageID: UInt32, oldParent: UInt32, newParent: UInt32, newName: String) throws {
+    func renameOrMoveObject(handle: UInt32, storageID: UInt32, oldParent: UInt32, newParent: UInt32, oldName: String, newName: String, isFolder: Bool) throws {
         lock.lock(); defer { lock.unlock() }
         guard handle != 0 && handle != Self.rootParentHandle else {
             throw MTPError.invalidResponse
         }
         try recoverSessionIfNeeded()
-        let normalizedName = newName.precomposedStringWithCanonicalMapping
+        let normalizedOld = oldName.precomposedStringWithCanonicalMapping
+        let normalizedNew = newName.precomposedStringWithCanonicalMapping
+
+        if oldParent == newParent && normalizedOld == normalizedNew {
+            return
+        }
+
         if oldParent != newParent {
             let destParam = newParent == Self.rootParentHandle ? 0 : newParent
             let (moveCode, _, _) = try transaction(.moveObject, params: [handle, storageID, destParam])
-            guard moveCode == MTPResponseCode.ok.rawValue else { throw MTPError.protocolError(moveCode) }
+            if moveCode == MTPResponseCode.ok.rawValue {
+                // Ne renommer que si le nom a réellement changé (Android échoue souvent sur un renommage identique après MoveObject)
+                if normalizedOld != normalizedNew {
+                    var namePayload = Data()
+                    MTPBinaryWriter.appendPTPString(normalizedNew, to: &namePayload)
+                    let (renCode, _, _) = try transaction(.setObjectPropValue, params: [handle, 0xDC07], sendData: namePayload)
+                    guard renCode == MTPResponseCode.ok.rawValue else { throw MTPError.protocolError(renCode) }
+                }
+            } else if moveCode == MTPResponseCode.operationNotSupported.rawValue
+                        || moveCode == MTPResponseCode.parameterNotSupported.rawValue {
+                // Fallback universel pour les appareils Android dont MtpServer ne supporte pas MoveObject (0x1019)
+                try copyAndDeleteFallback(
+                    handle: handle,
+                    storageID: storageID,
+                    oldParent: oldParent,
+                    newParent: newParent,
+                    newName: normalizedNew,
+                    isFolder: isFolder
+                )
+            } else {
+                throw MTPError.protocolError(moveCode)
+            }
+        } else {
+            var namePayload = Data()
+            MTPBinaryWriter.appendPTPString(normalizedNew, to: &namePayload)
+            let (renCode, _, _) = try transaction(.setObjectPropValue, params: [handle, 0xDC07], sendData: namePayload)
+            guard renCode == MTPResponseCode.ok.rawValue else { throw MTPError.protocolError(renCode) }
         }
-        var namePayload = Data()
-        MTPBinaryWriter.appendPTPString(normalizedName, to: &namePayload)
-        let (renCode, _, _) = try transaction(.setObjectPropValue, params: [handle, 0xDC07], sendData: namePayload)
-        guard renCode == MTPResponseCode.ok.rawValue else { throw MTPError.protocolError(renCode) }
+
         dirCache.removeValue(forKey: CacheKey(storageID: storageID, parentHandle: oldParent))
         dirCache.removeValue(forKey: CacheKey(storageID: storageID, parentHandle: newParent))
+    }
+
+    /// Fallback copier-puis-supprimer lorsque l'appareil Android retourne 0x2005/0x2006 sur MoveObject (0x1019).
+    private func copyAndDeleteFallback(
+        handle: UInt32,
+        storageID: UInt32,
+        oldParent: UInt32,
+        newParent: UInt32,
+        newName: String,
+        isFolder: Bool
+    ) throws {
+        if isFolder {
+            let newFolder = try createFolder(storageID: storageID, parentHandle: newParent, name: newName)
+            let children = try listChildren(storageID: storageID, parentHandle: handle)
+            for child in children {
+                try copyAndDeleteFallback(
+                    handle: child.handle,
+                    storageID: storageID,
+                    oldParent: handle,
+                    newParent: newFolder.handle,
+                    newName: child.filename,
+                    isFolder: child.isFolder
+                )
+            }
+            try deleteObject(handle: handle, storageID: storageID, parentHandle: oldParent)
+        } else {
+            let data = try readObject(handle: handle, offset: 0, length: nil)
+            _ = try writeFile(storageID: storageID, parentHandle: newParent, name: newName, data: data)
+            try deleteObject(handle: handle, storageID: storageID, parentHandle: oldParent)
+        }
     }
 
     private func updateCacheOnAdd(_ item: MTPObjectInfo, storageID: UInt32, parentHandle: UInt32) {

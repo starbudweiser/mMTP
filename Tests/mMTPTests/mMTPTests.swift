@@ -92,7 +92,7 @@ final class MockMTPClient: MTPClientProtocol {
         payloads.removeValue(forKey: handle)
     }
 
-    func renameOrMoveObject(handle: UInt32, storageID: UInt32, oldParent: UInt32, newParent: UInt32, newName: String) throws {
+    func renameOrMoveObject(handle: UInt32, storageID: UInt32, oldParent: UInt32, newParent: UInt32, oldName: String, newName: String, isFolder: Bool) throws {
         guard let old = objects[handle] else { throw MTPError.notFound }
         objects[handle] = MTPObjectInfo(
             handle: handle,
@@ -356,6 +356,72 @@ final class mMTPTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(tr.classResets, 1)
         // Vérifier que toutes les lectures USB sont alignées sur un multiple de maxPacketIn (512)
         XCTAssertTrue(tr.requestedReadLengths.allSatisfy { $0 % 512 == 0 })
+    }
+
+    func testMTPClientMoveSkipsRedundantRenameAndFallsBackOnUnsupported() throws {
+        final class MoveTransport: MTPTransport {
+            var sentOps: [UInt16] = []
+            var reads: [Data] = []
+            func open() throws {}
+            func close() {}
+            func writeBulk(_ data: Data, timeoutMs: UInt32) throws {
+                if data.count >= 8 {
+                    var r = MTPBinaryReader(data: data)
+                    _ = r.readUInt32()
+                    let t = r.readUInt16() ?? 0
+                    let code = r.readUInt16() ?? 0
+                    if t == MTPContainerType.command.rawValue {
+                        sentOps.append(code)
+                    }
+                }
+            }
+            func readBulk(maxLength: Int, timeoutMs: UInt32) throws -> Data {
+                guard !reads.isEmpty else { throw MTPError.timeout }
+                return reads.removeFirst()
+            }
+            func clearStall() {}
+        }
+
+        // Cas 1 : MoveObject supporté avec nom identique -> NE DOIT PAS appeler SetObjectPropValue (0x9804)
+        let tr1 = MoveTransport()
+        let c1 = MTPClient(transport: tr1)
+        tr1.reads.append(MTPBinaryWriter.makeContainer(type: .response, code: MTPResponseCode.ok.rawValue, transactionID: 1)) // openSession
+        try c1.openSession()
+        tr1.reads.append(MTPBinaryWriter.makeContainer(type: .response, code: MTPResponseCode.ok.rawValue, transactionID: 2)) // moveObject OK
+        try c1.renameOrMoveObject(handle: 50, storageID: 1, oldParent: 10, newParent: 20, oldName: "CD1.iso", newName: "CD1.iso", isFolder: false)
+        XCTAssertEqual(tr1.sentOps, [MTPOpCode.openSession.rawValue, MTPOpCode.moveObject.rawValue])
+
+        // Cas 2 : MoveObject renvoie 0x2005 OperationNotSupported -> fallback GetObject + SendObjectInfo + SendObject + DeleteObject
+        let tr2 = MoveTransport()
+        let c2 = MTPClient(transport: tr2)
+        tr2.reads.append(MTPBinaryWriter.makeContainer(type: .response, code: MTPResponseCode.ok.rawValue, transactionID: 1)) // openSession
+        try c2.openSession()
+        // tx 2: moveObject -> 0x2005
+        tr2.reads.append(MTPBinaryWriter.makeContainer(type: .response, code: MTPResponseCode.operationNotSupported.rawValue, transactionID: 2))
+        // tx 3: getObject -> "ISO"
+        tr2.reads.append(MTPBinaryWriter.makeContainer(type: .data, code: MTPOpCode.getObject.rawValue, transactionID: 3, payload: Data("ISO".utf8)))
+        tr2.reads.append(MTPBinaryWriter.makeContainer(type: .response, code: MTPResponseCode.ok.rawValue, transactionID: 3))
+        // tx 4: getObjectHandles (listChildren dans writeFile) -> vide
+        var emptyArr = Data()
+        MTPBinaryWriter.append(UInt32(0), to: &emptyArr)
+        tr2.reads.append(MTPBinaryWriter.makeContainer(type: .data, code: MTPOpCode.getObjectHandles.rawValue, transactionID: 4, payload: emptyArr))
+        tr2.reads.append(MTPBinaryWriter.makeContainer(type: .response, code: MTPResponseCode.ok.rawValue, transactionID: 4))
+        // tx 5: sendObjectInfo -> handle 99
+        var respParams = Data()
+        MTPBinaryWriter.append(UInt32(1), to: &respParams)
+        MTPBinaryWriter.append(UInt32(20), to: &respParams)
+        MTPBinaryWriter.append(UInt32(99), to: &respParams)
+        tr2.reads.append(MTPBinaryWriter.makeContainer(type: .response, code: MTPResponseCode.ok.rawValue, transactionID: 5, payload: respParams))
+        // tx 6: sendObject -> OK
+        tr2.reads.append(MTPBinaryWriter.makeContainer(type: .response, code: MTPResponseCode.ok.rawValue, transactionID: 6))
+        // tx 7: deleteObject -> OK
+        tr2.reads.append(MTPBinaryWriter.makeContainer(type: .response, code: MTPResponseCode.ok.rawValue, transactionID: 7))
+
+        try c2.renameOrMoveObject(handle: 50, storageID: 1, oldParent: 10, newParent: 20, oldName: "CD1.iso", newName: "CD1.iso", isFolder: false)
+        XCTAssertTrue(tr2.sentOps.contains(MTPOpCode.moveObject.rawValue))
+        XCTAssertTrue(tr2.sentOps.contains(MTPOpCode.getObject.rawValue))
+        XCTAssertTrue(tr2.sentOps.contains(MTPOpCode.sendObject.rawValue))
+        XCTAssertTrue(tr2.sentOps.contains(MTPOpCode.deleteObject.rawValue))
     }
 
     func testWebDAVRefusesPutOverExistingFolder() {

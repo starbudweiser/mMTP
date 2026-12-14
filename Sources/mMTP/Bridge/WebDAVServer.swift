@@ -570,7 +570,8 @@ final class WebDAVServer {
 
         case "MOVE":
             let dest = headers["destination"] ?? ""
-            return handleMove(share: share, slug: slug, relComponents: relComponents, destinationHeader: dest)
+            let overwrite = (headers["overwrite"] ?? "T").uppercased() != "F"
+            return handleMove(share: share, slug: slug, relComponents: relComponents, destinationHeader: dest, overwrite: overwrite)
 
         case "LOCK":
             let token = "opaquelocktoken:\(UUID().uuidString.lowercased())"
@@ -736,9 +737,17 @@ final class WebDAVServer {
         }
     }
 
-    private func handleMove(share: WebDAVMountedShare, slug: String, relComponents: [String], destinationHeader: String) -> HTTPResponse {
-        guard let destURL = URL(string: destinationHeader) else { return HTTPResponse(status: 400, reason: "Bad Request") }
-        let destParts = destURL.path.split(separator: "/").map(String.init)
+    private func handleMove(share: WebDAVMountedShare, slug: String, relComponents: [String], destinationHeader: String, overwrite: Bool = true) -> HTTPResponse {
+        let destRawPath: String
+        if destinationHeader.lowercased().hasPrefix("http://") || destinationHeader.lowercased().hasPrefix("https://") {
+            guard let destURL = URL(string: destinationHeader) else { return HTTPResponse(status: 400, reason: "Bad Request") }
+            destRawPath = destURL.path
+        } else {
+            let trimmed = destinationHeader.split(separator: "?", maxSplits: 1).first.map(String.init) ?? destinationHeader
+            destRawPath = trimmed.removingPercentEncoding ?? trimmed
+        }
+        if destRawPath.contains("\0") { return HTTPResponse(status: 400, reason: "Bad Request") }
+        let destParts = destRawPath.split(separator: "/").map(String.init)
         if destParts.contains(".") || destParts.contains("..") { return HTTPResponse(status: 400, reason: "Bad Request") }
         guard destParts.first == slug else { return HTTPResponse(status: 502, reason: "Bad Gateway") }
         let destRel = Array(destParts.dropFirst())
@@ -769,15 +778,33 @@ final class WebDAVServer {
                 }
                 newParentHandle = folder.handle
             }
+            var replacedExisting = false
+            if let existing = try share.client.resolvePath(storageID: share.storageID, pathComponents: destRel),
+               existing.handle != source.handle {
+                guard overwrite else {
+                    return HTTPResponse(status: 412, reason: "Precondition Failed")
+                }
+                if existing.isFolder && !source.isFolder {
+                    return HTTPResponse(status: 405, reason: "Method Not Allowed")
+                }
+                try share.client.deleteObject(handle: existing.handle, storageID: share.storageID, parentHandle: existing.parentHandle)
+                replacedExisting = true
+            }
             try share.client.renameOrMoveObject(
                 handle: source.handle,
                 storageID: share.storageID,
                 oldParent: source.parentHandle,
                 newParent: newParentHandle,
-                newName: newName
+                oldName: source.filename,
+                newName: newName,
+                isFolder: source.isFolder
             )
-            return HTTPResponse(status: 201, reason: "Created")
+            onActivity?(.write, newName, "MOVE", 0)
+            return replacedExisting
+                ? HTTPResponse(status: 204, reason: "No Content")
+                : HTTPResponse(status: 201, reason: "Created")
         } catch {
+            onActivity?(.error, newName, error.localizedDescription, 0)
             return HTTPResponse(status: 500, reason: "Internal Server Error")
         }
     }
