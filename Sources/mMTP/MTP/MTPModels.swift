@@ -188,10 +188,17 @@ struct ActivityEntry: Identifiable, Equatable, Sendable {
 }
 
 enum ByteFormatter {
-    static func format(_ bytes: UInt64) -> String {
+    private static let lock = NSLock()
+    private static let formatter: ByteCountFormatter = {
         let fmt = ByteCountFormatter()
         fmt.allowedUnits = [.useKB, .useMB, .useGB, .useTB]
         fmt.countStyle = .file
-        return fmt.string(fromByteCount: Int64(min(bytes, UInt64(Int64.max))))
+        return fmt
+    }()
+
+    static func format(_ bytes: UInt64) -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return formatter.string(fromByteCount: Int64(min(bytes, UInt64(Int64.max))))
     }
 }

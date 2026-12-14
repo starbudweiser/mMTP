@@ -152,9 +152,19 @@ enum MTPBinaryWriter {
         append(UInt16(0), to: &data)
     }
 
+    static func makeHeader(type: MTPContainerType, code: UInt16, transactionID: UInt32, payloadLength: Int) -> Data {
+        var out = Data(capacity: 12)
+        let total = UInt32(clamping: 12 + payloadLength)
+        append(total, to: &out)
+        append(type.rawValue, to: &out)
+        append(code, to: &out)
+        append(transactionID, to: &out)
+        return out
+    }
+
     static func makeContainer(type: MTPContainerType, code: UInt16, transactionID: UInt32, payload: Data = Data()) -> Data {
         var out = Data(capacity: 12 + payload.count)
-        let total = UInt32(12 + payload.count)
+        let total = UInt32(clamping: 12 + payload.count)
         append(total, to: &out)
         append(type.rawValue, to: &out)
         append(code, to: &out)
@@ -193,14 +203,38 @@ enum MTPBinaryWriter {
         return d
     }
 
+    /// Parseur PTP ISO (`yyyyMMdd'T'HHmmss[Z]`) sans allocation `DateFormatter`.
     static func parsePTPDate(_ s: String) -> Date {
-        guard s.count >= 15 else { return Date() }
-        let df = DateFormatter()
-        df.locale = Locale(identifier: "en_US_POSIX")
-        df.timeZone = TimeZone.current
-        df.dateFormat = "yyyyMMdd'T'HHmmss"
-        let prefix = String(s.prefix(15))
-        return df.date(from: prefix) ?? Date()
+        let bytes = Array(s.utf8)
+        guard bytes.count >= 15, bytes[8] == 0x54 else { return Date() } // 'T'
+        func digits(_ start: Int, _ len: Int) -> Int32? {
+            var v: Int32 = 0
+            for i in start..<(start + len) {
+                let b = bytes[i]
+                guard b >= 0x30 && b <= 0x39 else { return nil }
+                v = v * 10 + Int32(b - 0x30)
+            }
+            return v
+        }
+        guard let year = digits(0, 4),
+              let month = digits(4, 2), (1...12).contains(month),
+              let day = digits(6, 2), (1...31).contains(day),
+              let hour = digits(9, 2), (0...23).contains(hour),
+              let minute = digits(11, 2), (0...59).contains(minute),
+              let second = digits(13, 2), (0...60).contains(second) else {
+            return Date()
+        }
+        var t = tm()
+        t.tm_year = year - 1900
+        t.tm_mon = month - 1
+        t.tm_mday = day
+        t.tm_hour = hour
+        t.tm_min = minute
+        t.tm_sec = second
+        t.tm_isdst = -1
+        let isUTC = bytes.last == 0x5A || bytes.last == 0x7A // 'Z' / 'z'
+        let epoch = isUTC ? timegm(&t) : mktime(&t)
+        return epoch == -1 ? Date() : Date(timeIntervalSince1970: TimeInterval(epoch))
     }
 }
 
@@ -223,7 +257,8 @@ final class MTPClient: MTPClientProtocol {
         let fetchedAt: Date
     }
     private var dirCache: [CacheKey: CacheEntry] = [:]
-    private let cacheTTL: TimeInterval = 5.0
+    private let cacheTTL: TimeInterval = 15.0
+    private let maxCacheEntries = 256
 
     init(transport: MTPTransport) {
         self.transport = transport
@@ -317,6 +352,7 @@ final class MTPClient: MTPClientProtocol {
             }
         }
         dirCache[key] = CacheEntry(items: items, fetchedAt: Date())
+        pruneDirCacheIfNeeded()
         return items
     }
 
@@ -411,35 +447,38 @@ final class MTPClient: MTPClientProtocol {
 
     func createFolder(storageID: UInt32, parentHandle: UInt32, name: String) throws -> MTPObjectInfo {
         lock.lock(); defer { lock.unlock() }
+        let normalizedName = name.precomposedStringWithCanonicalMapping
         let parentParam = parentHandle == Self.rootParentHandle ? 0 : parentHandle
         let objInfo = MTPBinaryWriter.makeObjectInfo(
             storageID: storageID,
             formatCode: 0x3001,
             size: 0,
             parentHandle: parentParam,
-            filename: name
+            filename: normalizedName
         )
         let (code, _, respParams) = try transaction(.sendObjectInfo, params: [storageID, parentParam], sendData: objInfo)
         guard code == MTPResponseCode.ok.rawValue, let newHandle = respParams.dropFirst(2).first ?? respParams.last else {
             throw MTPError.protocolError(code)
         }
-        invalidateCache(storageID: storageID)
-        return MTPObjectInfo(
+        let created = MTPObjectInfo(
             handle: newHandle,
             storageID: storageID,
             formatCode: 0x3001,
             parentHandle: parentHandle,
-            filename: name,
+            filename: normalizedName,
             size: 0,
             modificationDate: Date(),
             creationDate: Date()
         )
+        updateCacheOnAdd(created, storageID: storageID, parentHandle: parentHandle)
+        return created
     }
 
     func writeFile(storageID: UInt32, parentHandle: UInt32, name: String, data: Data) throws -> MTPObjectInfo {
         lock.lock(); defer { lock.unlock() }
+        let normalizedName = name.precomposedStringWithCanonicalMapping
         // Supprimer l'existant si déjà présent (comportement PUT WebDAV)
-        if let existing = try listChildren(storageID: storageID, parentHandle: parentHandle).first(where: { $0.filename == name }) {
+        if let existing = try listChildren(storageID: storageID, parentHandle: parentHandle).first(where: { $0.filename == normalizedName }) {
             try? deleteObject(handle: existing.handle, storageID: storageID, parentHandle: parentHandle)
         }
         let parentParam = parentHandle == Self.rootParentHandle ? 0 : parentHandle
@@ -448,7 +487,7 @@ final class MTPClient: MTPClientProtocol {
             formatCode: 0x3000,
             size: UInt32(min(data.count, Int(UInt32.max))),
             parentHandle: parentParam,
-            filename: name
+            filename: normalizedName
         )
         let (infoCode, _, respParams) = try transaction(.sendObjectInfo, params: [storageID, parentParam], sendData: objInfo)
         guard infoCode == MTPResponseCode.ok.rawValue, let newHandle = respParams.dropFirst(2).first ?? respParams.last else {
@@ -458,38 +497,72 @@ final class MTPClient: MTPClientProtocol {
         guard sendCode == MTPResponseCode.ok.rawValue else {
             throw MTPError.protocolError(sendCode)
         }
-        invalidateCache(storageID: storageID)
-        return MTPObjectInfo(
+        let created = MTPObjectInfo(
             handle: newHandle,
             storageID: storageID,
             formatCode: 0x3000,
             parentHandle: parentHandle,
-            filename: name,
+            filename: normalizedName,
             size: UInt64(data.count),
             modificationDate: Date(),
             creationDate: Date()
         )
+        updateCacheOnAdd(created, storageID: storageID, parentHandle: parentHandle)
+        return created
     }
 
     func deleteObject(handle: UInt32, storageID: UInt32, parentHandle: UInt32) throws {
         lock.lock(); defer { lock.unlock() }
         let (code, _, _) = try transaction(.deleteObject, params: [handle, 0])
         guard code == MTPResponseCode.ok.rawValue else { throw MTPError.protocolError(code) }
-        invalidateCache(storageID: storageID)
+        let key = CacheKey(storageID: storageID, parentHandle: parentHandle)
+        if let cached = dirCache[key] {
+            let filtered = cached.items.filter { $0.handle != handle }
+            dirCache[key] = CacheEntry(items: filtered, fetchedAt: Date())
+        }
+        // Invalider aussi le sous-dossier supprimé s'il était en cache
+        dirCache.removeValue(forKey: CacheKey(storageID: storageID, parentHandle: handle))
     }
 
     func renameOrMoveObject(handle: UInt32, storageID: UInt32, oldParent: UInt32, newParent: UInt32, newName: String) throws {
         lock.lock(); defer { lock.unlock() }
+        let normalizedName = newName.precomposedStringWithCanonicalMapping
         if oldParent != newParent {
             let destParam = newParent == Self.rootParentHandle ? 0 : newParent
             let (moveCode, _, _) = try transaction(.moveObject, params: [handle, storageID, destParam])
             guard moveCode == MTPResponseCode.ok.rawValue else { throw MTPError.protocolError(moveCode) }
         }
         var namePayload = Data()
-        MTPBinaryWriter.appendPTPString(newName, to: &namePayload)
+        MTPBinaryWriter.appendPTPString(normalizedName, to: &namePayload)
         let (renCode, _, _) = try transaction(.setObjectPropValue, params: [handle, 0xDC07], sendData: namePayload)
         guard renCode == MTPResponseCode.ok.rawValue else { throw MTPError.protocolError(renCode) }
-        invalidateCache(storageID: storageID)
+        dirCache.removeValue(forKey: CacheKey(storageID: storageID, parentHandle: oldParent))
+        dirCache.removeValue(forKey: CacheKey(storageID: storageID, parentHandle: newParent))
+    }
+
+    private func updateCacheOnAdd(_ item: MTPObjectInfo, storageID: UInt32, parentHandle: UInt32) {
+        let key = CacheKey(storageID: storageID, parentHandle: parentHandle)
+        if let cached = dirCache[key] {
+            var updated = cached.items.filter { $0.handle != item.handle && $0.filename != item.filename }
+            updated.append(item)
+            dirCache[key] = CacheEntry(items: updated, fetchedAt: Date())
+        }
+        if item.isFolder {
+            dirCache[CacheKey(storageID: storageID, parentHandle: item.handle)] = CacheEntry(items: [], fetchedAt: Date())
+            pruneDirCacheIfNeeded()
+        }
+    }
+
+    private func pruneDirCacheIfNeeded() {
+        guard dirCache.count > maxCacheEntries else { return }
+        let now = Date()
+        dirCache = dirCache.filter { now.timeIntervalSince($0.value.fetchedAt) < cacheTTL }
+        if dirCache.count > maxCacheEntries {
+            let sorted = dirCache.sorted { $0.value.fetchedAt < $1.value.fetchedAt }
+            for (key, _) in sorted.prefix(dirCache.count - maxCacheEntries) {
+                dirCache.removeValue(forKey: key)
+            }
+        }
     }
 
     func invalidateCache(storageID: UInt32?) {
@@ -509,11 +582,20 @@ final class MTPClient: MTPClientProtocol {
         if nextTxID == 0 { nextTxID = 1 }
 
         let cmd = MTPBinaryWriter.makeCommand(op, transactionID: tx, params: params)
-        try transport.writeBulk(cmd, timeoutMs: 15_000)
-
-        if let sendData {
-            let dataContainer = MTPBinaryWriter.makeContainer(type: .data, code: op.rawValue, transactionID: tx, payload: sendData)
-            try transport.writeBulk(dataContainer, timeoutMs: 60_000)
+        do {
+            try transport.writeBulk(cmd, timeoutMs: 15_000)
+            if let sendData {
+                let header = MTPBinaryWriter.makeHeader(
+                    type: .data,
+                    code: op.rawValue,
+                    transactionID: tx,
+                    payloadLength: sendData.count
+                )
+                try transport.writeBulkContainer(header: header, payload: sendData, timeoutMs: 30_000)
+            }
+        } catch {
+            transport.clearStall()
+            throw error
         }
 
         var responseData = Data()
@@ -525,20 +607,32 @@ final class MTPClient: MTPClientProtocol {
             let typeRaw = r.readUInt16() ?? 0
             let code = r.readUInt16() ?? 0
             _ = r.readUInt32() // txID
+            guard totalLen >= 12, totalLen <= 512 * 1024 * 1024 else { throw MTPError.invalidResponse }
 
-            var packet = first
-            while packet.count < totalLen && totalLen < 512 * 1024 * 1024 {
-                let remaining = totalLen - packet.count
-                let chunk = try transport.readBulk(maxLength: min(remaining, 262_144), timeoutMs: 30_000)
-                if chunk.isEmpty { break }
-                packet.append(chunk)
-            }
-
+            let expectedPayload = totalLen - 12
             if typeRaw == MTPContainerType.data.rawValue {
-                responseData = Data(packet.dropFirst(12))
+                var payload = Data()
+                payload.reserveCapacity(min(expectedPayload, 64 * 1024 * 1024))
+                if first.count > 12 {
+                    payload.append(first[12..<min(first.count, totalLen)])
+                }
+                while payload.count < expectedPayload {
+                    let remaining = expectedPayload - payload.count
+                    let chunk = try transport.readBulk(maxLength: min(remaining, 262_144), timeoutMs: 30_000)
+                    if chunk.isEmpty { break }
+                    payload.append(chunk)
+                }
+                responseData = payload
                 continue
             }
             if typeRaw == MTPContainerType.response.rawValue {
+                var packet = first
+                while packet.count < totalLen {
+                    let remaining = totalLen - packet.count
+                    let chunk = try transport.readBulk(maxLength: min(remaining, 65_536), timeoutMs: 30_000)
+                    if chunk.isEmpty { break }
+                    packet.append(chunk)
+                }
                 var pr = MTPBinaryReader(data: Data(packet.dropFirst(12)))
                 var respParams: [UInt32] = []
                 while let p = pr.readUInt32() { respParams.append(p) }

@@ -88,7 +88,9 @@ final class Updater: ObservableObject {
                 state = .upToDate
                 return
             }
-            guard let s = zip?["browser_download_url"] as? String, let url = URL(string: s) else {
+            guard let s = zip?["browser_download_url"] as? String,
+                  let url = URL(string: s),
+                  url.scheme?.lowercased() == "https" else {
                 throw UpdateError.noRelease
             }
             assetURL = url
@@ -101,9 +103,13 @@ final class Updater: ObservableObject {
     func install(busy: Bool) async {
         guard case .available(let version) = state, let url = assetURL, !busy else { return }
         state = .downloading
+        let work = FileManager.default.temporaryDirectory.appendingPathComponent("mMTP-update-\(UUID().uuidString)")
         do {
-            let work = FileManager.default.temporaryDirectory.appendingPathComponent("mMTP-update-\(UUID().uuidString)")
-            try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(
+                at: work,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
             let (tmp, resp) = try await URLSession.shared.download(from: url)
             guard (resp as? HTTPURLResponse)?.statusCode == 200 else { throw UpdateError.download }
             let zip = work.appendingPathComponent("update.zip")
@@ -114,6 +120,7 @@ final class Updater: ObservableObject {
             try await Self.verify(app, currentVersion: currentVersion)
             try Self.swapAndRelaunch(new: app, work: work)
         } catch {
+            try? FileManager.default.removeItem(at: work)
             state = .failed(error.localizedDescription)
             _ = version
         }
@@ -148,14 +155,18 @@ final class Updater: ObservableObject {
         let script = work.appendingPathComponent("swap.sh")
         let body = """
         #!/bin/sh
-        while kill -0 \(ProcessInfo.processInfo.processIdentifier) 2>/dev/null; do sleep 0.3; done
-        rm -rf "\(target)" && /usr/bin/ditto "\(new.path)" "\(target)" && /usr/bin/open -g "\(target)"
-        rm -rf "\(work.path)"
+        PID="$1"
+        TARGET="$2"
+        NEW_APP="$3"
+        WORK_DIR="$4"
+        while kill -0 "$PID" 2>/dev/null; do sleep 0.3; done
+        rm -rf -- "$TARGET" && /usr/bin/ditto "$NEW_APP" "$TARGET" && /usr/bin/open -g "$TARGET"
+        rm -rf -- "$WORK_DIR"
         """
         try body.write(to: script, atomically: true, encoding: .utf8)
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/sh")
-        p.arguments = [script.path]
+        p.arguments = [script.path, String(ProcessInfo.processInfo.processIdentifier), target, new.path, work.path]
         p.standardOutput = FileHandle.nullDevice
         p.standardError = FileHandle.nullDevice
         try p.run()

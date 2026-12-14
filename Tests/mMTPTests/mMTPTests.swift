@@ -195,15 +195,71 @@ final class mMTPTests: XCTestCase {
         XCTAssertEqual(getNew.status, 200)
         XCTAssertEqual(String(decoding: getNew.body, as: UTF8.self), "PNGDATA")
 
-        // Fichiers AppleDouble (._*) gérés en RAM sans polluer MTP
+        // Fichiers AppleDouble (._*) et .DS_Store gérés en RAM avec XML LOCK complet (évite EPERM/-8062 Finder)
         let putDot = server.processRequest(method: "PUT", rawTarget: "/huion/DCIM/._Test.PNG", headers: auth, body: Data([0x00, 0x05]))
         XCTAssertEqual(putDot.status, 201)
         XCTAssertFalse(mock.objects.values.contains(where: { $0.filename == "._Test.PNG" }))
+
+        let putDS = server.processRequest(method: "PUT", rawTarget: "/huion/DCIM/.DS_Store", headers: auth, body: Data())
+        XCTAssertEqual(putDS.status, 201)
+        let lockDS = server.processRequest(method: "LOCK", rawTarget: "/huion/DCIM/.DS_Store", headers: auth, body: Data())
+        XCTAssertEqual(lockDS.status, 200)
+        XCTAssertNotNil(lockDS.headers["Lock-Token"])
+        XCTAssertTrue(String(decoding: lockDS.body, as: UTF8.self).contains("<D:lockdiscovery>"))
+
+        // Sous-arborescence .TemporaryItems gérée en RAM
+        let tmpPut = server.processRequest(method: "PUT", rawTarget: "/huion/.TemporaryItems/folders.501/item", headers: auth, body: Data("tmp".utf8))
+        XCTAssertEqual(tmpPut.status, 201)
+
+        // MKCOL sur dossier existant -> 405 Method Not Allowed
+        let dupMkcol = server.processRequest(method: "MKCOL", rawTarget: "/huion/DCIM", headers: auth, body: Data())
+        XCTAssertEqual(dupMkcol.status, 405)
+
+        // ChunkedDecoder incrémental O(N)
+        var dec = WebDAVServer.ChunkedDecoder()
+        XCTAssertNil(dec.append(Data("5\r\nHe".utf8)))
+        XCTAssertNil(dec.append(Data("llo\r\n6\r\n World\r\n".utf8)))
+        let decoded = dec.append(Data("0\r\n\r\nNEXT".utf8))
+        XCTAssertEqual(decoded, Data("Hello World".utf8))
+        XCTAssertEqual(dec.leftover, Data("NEXT".utf8))
 
         // LOCK / UNLOCK
         let lock = server.processRequest(method: "LOCK", rawTarget: "/huion/DCIM/Test.PNG", headers: auth, body: Data())
         XCTAssertEqual(lock.status, 200)
         XCTAssertNotNil(lock.headers["Lock-Token"])
+
+        // Sécurité : traversal de chemin rejeté (400)
+        let traversal = server.processRequest(method: "GET", rawTarget: "/huion/DCIM/../../etc/passwd", headers: auth, body: Data())
+        XCTAssertEqual(traversal.status, 400)
+
+        // MOVE d'un fichier temporaire vers .DS_Store : absorbé en RAM, aucun .DS_Store sur MTP
+        let putTmp = server.processRequest(method: "PUT", rawTarget: "/huion/DCIM/tmp1234", headers: auth, body: Data("DS".utf8))
+        XCTAssertEqual(putTmp.status, 201)
+        var moveHeaders = auth
+        moveHeaders["destination"] = "http://127.0.0.1:12345/huion/DCIM/.DS_Store"
+        let mvDS = server.processRequest(method: "MOVE", rawTarget: "/huion/DCIM/tmp1234", headers: moveHeaders, body: Data())
+        XCTAssertEqual(mvDS.status, 201)
+        XCTAssertFalse(mock.objects.values.contains(where: { $0.filename == ".DS_Store" }))
+        XCTAssertFalse(mock.objects.values.contains(where: { $0.filename == "tmp1234" }))
+    }
+
+    func testParsePTPDateAndZeroAllocFormatters() {
+        let d = MTPBinaryWriter.parsePTPDate("20261214T102030Z")
+        let comps = Calendar(identifier: .gregorian).dateComponents(in: TimeZone(secondsFromGMT: 0)!, from: d)
+        XCTAssertEqual(comps.year, 2026)
+        XCTAssertEqual(comps.month, 12)
+        XCTAssertEqual(comps.day, 14)
+        XCTAssertEqual(comps.hour, 10)
+        XCTAssertEqual(comps.minute, 20)
+        XCTAssertEqual(comps.second, 30)
+
+        let hdr = MTPBinaryWriter.makeHeader(type: .data, code: MTPOpCode.sendObject.rawValue, transactionID: 9, payloadLength: 100)
+        XCTAssertEqual(hdr.count, 12)
+        var r = MTPBinaryReader(data: hdr)
+        XCTAssertEqual(r.readUInt32(), 112)
+        XCTAssertEqual(r.readUInt16(), MTPContainerType.data.rawValue)
+        XCTAssertEqual(r.readUInt16(), MTPOpCode.sendObject.rawValue)
+        XCTAssertEqual(r.readUInt32(), 9)
     }
 
     func testVersionCompare() {

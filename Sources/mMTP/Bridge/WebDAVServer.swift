@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import Security
 
 /// Volume enregistré auprès du serveur WebDAV local.
 struct WebDAVMountedShare {
@@ -13,22 +14,45 @@ struct WebDAVMountedShare {
 
 /// Serveur HTTP/1.1 + WebDAV (RFC 4918) écoutant uniquement sur 127.0.0.1 pour le Finder macOS.
 final class WebDAVServer {
+    private static let maxHeaderBytes = 64 * 1024               // 64 Ko max d'en-têtes HTTP
+    private static let maxBodyBytes = Int(UInt32.max)           // Limite MTP 32 bits (~4 Go)
+    private static let maxConcurrentConnections = 64
+    private static let maxMetadataEntries = 512
+    private static let maxMetadataTotalBytes = 16 * 1024 * 1024 // 16 Mo max en RAM pour ._*/.DS_Store
+
     private var listener: NWListener?
     private let queue = DispatchQueue(label: "fr.stephan.mmtp.webdav", attributes: .concurrent)
     private let stateLock = NSLock()
 
     private var shares: [String: WebDAVMountedShare] = [:]
-    /// Fichiers métadonnées macOS (._*, .DS_Store, .TemporaryItems) gardés en mémoire pour éviter l'erreur Finder -36.
+    /// Fichiers métadonnées macOS (._*, .DS_Store, .TemporaryItems) bornés en RAM pour éviter l'erreur Finder -36/-8062.
     private var macMetadataFiles: [String: Data] = [:]
+    private var macMetadataOrder: [String] = []
+    private var macMetadataBytes: Int = 0
     private var locks: [String: String] = [:]
+    private var activeConnections: Int = 0
 
     private(set) var activePort: UInt16 = 0
     private(set) var isRunning = false
     let authUser = "mmtp"
-    let authPass = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+    let authPass: String = WebDAVServer.generateSecretToken()
+
+    private lazy var expectedAuthHeader: [UInt8] = {
+        let token = Data("\(authUser):\(authPass)".utf8).base64EncodedString()
+        return Array("Basic \(token)".utf8)
+    }()
 
     var onActivity: ((ActivityEntry.Kind, String, String, Int) -> Void)?
     var onDebugLog: ((String) -> Void)?
+
+    private static func generateSecretToken() -> String {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        if status == errSecSuccess {
+            return bytes.map { String(format: "%02x", $0) }.joined()
+        }
+        return UUID().uuidString.replacingOccurrences(of: "-", with: "")
+    }
 
     func start(preferredPort: UInt16?) throws -> UInt16 {
         stop()
@@ -83,7 +107,10 @@ final class WebDAVServer {
         activePort = 0
         stateLock.lock()
         macMetadataFiles.removeAll()
+        macMetadataOrder.removeAll()
+        macMetadataBytes = 0
         locks.removeAll()
+        activeConnections = 0
         stateLock.unlock()
     }
 
@@ -96,6 +123,13 @@ final class WebDAVServer {
     func unregisterShare(slug: String) {
         stateLock.lock()
         shares.removeValue(forKey: slug)
+        let prefix = "\(slug)/"
+        for k in macMetadataFiles.keys where k.hasPrefix(prefix) {
+            if let removed = macMetadataFiles.removeValue(forKey: k) {
+                macMetadataBytes -= removed.count
+            }
+        }
+        macMetadataOrder.removeAll { $0.hasPrefix(prefix) }
         stateLock.unlock()
     }
 
@@ -107,9 +141,35 @@ final class WebDAVServer {
     // MARK: - Connexions HTTP/1.1
 
     private func handleConnection(_ conn: NWConnection) {
+        stateLock.lock()
+        if activeConnections >= Self.maxConcurrentConnections {
+            stateLock.unlock()
+            conn.cancel()
+            return
+        }
+        activeConnections += 1
+        stateLock.unlock()
+
+        var released = false
+        let releaseOnce: () -> Void = { [weak self] in
+            guard let self else { return }
+            self.stateLock.lock()
+            if !released {
+                released = true
+                self.activeConnections = max(0, self.activeConnections - 1)
+            }
+            self.stateLock.unlock()
+        }
+
         onDebugLog?("CONN OPEN")
         conn.stateUpdateHandler = { [weak self] st in
             self?.onDebugLog?("CONN STATE \(st)")
+            switch st {
+            case .cancelled, .failed:
+                releaseOnce()
+            default:
+                break
+            }
         }
         conn.start(queue: queue)
         receiveRequest(on: conn, buffer: Data())
@@ -121,15 +181,24 @@ final class WebDAVServer {
             handleBufferedRequest(on: conn, acc: buffer)
             return
         }
+        if buffer.count > Self.maxHeaderBytes {
+            sendResponse(HTTPResponse(status: 431, reason: "Request Header Fields Too Large"), keepAlive: false, leftover: Data(), on: conn)
+            return
+        }
         conn.receive(minimumIncompleteLength: 1, maximumLength: 262_144) { [weak self] data, _, isComplete, error in
             guard let self else { conn.cancel(); return }
             if error != nil { conn.cancel(); return }
             var acc = buffer
             if let data { acc.append(data) }
 
-            guard acc.range(of: sep) != nil else {
-                if isComplete { conn.cancel() }
-                else { self.receiveRequest(on: conn, buffer: acc) }
+            if acc.range(of: sep) == nil {
+                if acc.count > Self.maxHeaderBytes {
+                    self.sendResponse(HTTPResponse(status: 431, reason: "Request Header Fields Too Large"), keepAlive: false, leftover: Data(), on: conn)
+                } else if isComplete {
+                    conn.cancel()
+                } else {
+                    self.receiveRequest(on: conn, buffer: acc)
+                }
                 return
             }
             self.handleBufferedRequest(on: conn, acc: acc)
@@ -139,62 +208,82 @@ final class WebDAVServer {
     private func handleBufferedRequest(on conn: NWConnection, acc: Data) {
         let sep = Data("\r\n\r\n".utf8)
         guard let headerRange = acc.range(of: sep) else { conn.cancel(); return }
+        if headerRange.lowerBound > Self.maxHeaderBytes {
+            sendResponse(HTTPResponse(status: 431, reason: "Request Header Fields Too Large"), keepAlive: false, leftover: Data(), on: conn)
+            return
+        }
 
-            let headerData = acc[..<headerRange.lowerBound]
-            guard let headerStr = String(data: headerData, encoding: .utf8) else {
-                conn.cancel(); return
+        let headerData = acc[..<headerRange.lowerBound]
+        guard let headerStr = String(data: headerData, encoding: .utf8) else {
+            conn.cancel(); return
+        }
+        let lines = headerStr.components(separatedBy: "\r\n")
+        guard let reqLine = lines.first else { conn.cancel(); return }
+        let parts = reqLine.split(separator: " ", maxSplits: 2)
+        guard parts.count >= 2 else { conn.cancel(); return }
+
+        let method = String(parts[0]).uppercased()
+        let rawTarget = String(parts[1])
+        var headers: [String: String] = [:]
+        headers.reserveCapacity(lines.count)
+        for line in lines.dropFirst() {
+            if let colon = line.firstIndex(of: ":") {
+                let k = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                let v = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                headers[k] = v
             }
-            let lines = headerStr.components(separatedBy: "\r\n")
-            guard let reqLine = lines.first else { conn.cancel(); return }
-            let parts = reqLine.split(separator: " ", maxSplits: 2)
-            guard parts.count >= 2 else { conn.cancel(); return }
+        }
 
-            let method = String(parts[0]).uppercased()
-            let rawTarget = String(parts[1])
-            var headers: [String: String] = [:]
-            for line in lines.dropFirst() {
-                if let colon = line.firstIndex(of: ":") {
-                    let k = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
-                    let v = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-                    headers[k] = v
-                }
-            }
+        let contentLength = Int(headers["content-length"] ?? "0") ?? 0
+        if contentLength < 0 || contentLength > Self.maxBodyBytes {
+            sendResponse(HTTPResponse(status: 413, reason: "Payload Too Large"), keepAlive: false, leftover: Data(), on: conn)
+            return
+        }
 
-            if headers["expect"]?.lowercased() == "100-continue" {
-                conn.send(content: Data("HTTP/1.1 100 Continue\r\n\r\n".utf8), completion: .contentProcessed { _ in })
-            }
+        if headers["expect"]?.lowercased() == "100-continue" {
+            conn.send(content: Data("HTTP/1.1 100 Continue\r\n\r\n".utf8), completion: .contentProcessed { _ in })
+        }
 
-            let shouldKeepAlive = headers["connection"]?.lowercased() != "close"
-            let bodyStart = headerRange.upperBound
-            let existingBody = Data(acc[bodyStart...])
-            let contentLength = Int(headers["content-length"] ?? "0") ?? 0
-            let isChunked = headers["transfer-encoding"]?.lowercased().contains("chunked") == true
+        let shouldKeepAlive = headers["connection"]?.lowercased() != "close"
+        let bodyStart = headerRange.upperBound
+        let existingBody = Data(acc[bodyStart...])
+        let isChunked = headers["transfer-encoding"]?.lowercased().contains("chunked") == true
 
-            if isChunked {
-                self.readChunkedBody(conn: conn, initial: existingBody) { body in
-                    let resp = self.processRequest(method: method, rawTarget: rawTarget, headers: headers, body: body)
-                    self.sendResponse(resp, keepAlive: false, leftover: Data(), on: conn)
-                }
-            } else if existingBody.count < contentLength {
-                self.readFixedBody(conn: conn, acc: existingBody, targetLength: contentLength) { body, leftover in
+        if isChunked {
+            var decoder = ChunkedDecoder()
+            if let body = decoder.append(existingBody) {
+                let resp = self.processRequest(method: method, rawTarget: rawTarget, headers: headers, body: body)
+                self.sendResponse(resp, keepAlive: shouldKeepAlive, leftover: decoder.leftover, on: conn)
+            } else {
+                self.readChunkedBody(conn: conn, decoder: decoder) { body, leftover in
                     let resp = self.processRequest(method: method, rawTarget: rawTarget, headers: headers, body: body)
                     self.sendResponse(resp, keepAlive: shouldKeepAlive, leftover: leftover, on: conn)
                 }
-            } else {
-                let body = contentLength > 0 ? Data(existingBody.prefix(contentLength)) : Data()
-                let leftover = contentLength < existingBody.count ? Data(existingBody.dropFirst(contentLength)) : Data()
+            }
+        } else if existingBody.count < contentLength {
+            var prealloc = Data()
+            prealloc.reserveCapacity(min(contentLength, 64 * 1024 * 1024))
+            prealloc.append(existingBody)
+            self.readFixedBody(conn: conn, acc: prealloc, targetLength: contentLength) { body, leftover in
                 let resp = self.processRequest(method: method, rawTarget: rawTarget, headers: headers, body: body)
                 self.sendResponse(resp, keepAlive: shouldKeepAlive, leftover: leftover, on: conn)
             }
+        } else {
+            let body = contentLength > 0 ? Data(existingBody.prefix(contentLength)) : Data()
+            let leftover = contentLength < existingBody.count ? Data(existingBody.dropFirst(contentLength)) : Data()
+            let resp = self.processRequest(method: method, rawTarget: rawTarget, headers: headers, body: body)
+            self.sendResponse(resp, keepAlive: shouldKeepAlive, leftover: leftover, on: conn)
+        }
     }
 
     private func readFixedBody(conn: NWConnection, acc: Data, targetLength: Int, done: @escaping (Data, Data) -> Void) {
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 262_144) { [weak self] data, _, isComplete, _ in
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 262_144) { [weak self] data, _, isComplete, error in
             guard let self else { conn.cancel(); return }
+            if error != nil { conn.cancel(); return }
             var next = acc
             if let data { next.append(data) }
             if next.count >= targetLength || isComplete {
-                let body = Data(next.prefix(targetLength))
+                let body = next.count == targetLength ? next : Data(next.prefix(targetLength))
                 let leftover = targetLength < next.count ? Data(next.dropFirst(targetLength)) : Data()
                 done(body, leftover)
             } else {
@@ -203,45 +292,117 @@ final class WebDAVServer {
         }
     }
 
-    private func readChunkedBody(conn: NWConnection, initial: Data, done: @escaping (Data) -> Void) {
-        if let decoded = Self.decodeChunked(initial) {
-            done(decoded)
-            return
+    /// Décodeur HTTP Transfer-Encoding: chunked incrémental O(N) avec curseur (évite les décalages mémoire).
+    struct ChunkedDecoder {
+        private var pending = Data()
+        private var cursor: Int = 0
+        private var output = Data()
+        private var remainingInChunk: Int? = nil
+        private var expectingChunkCRLF = false
+        private(set) var finished = false
+        private(set) var leftover = Data()
+
+        private var availableCount: Int { pending.count - cursor }
+
+        private mutating func compactIfNeeded() {
+            if cursor >= 65_536 && cursor > pending.count / 2 {
+                pending.removeSubrange(..<cursor)
+                cursor = 0
+            }
         }
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 262_144) { [weak self] data, _, isComplete, _ in
+
+        mutating func append(_ chunk: Data) -> Data? {
+            if !chunk.isEmpty { pending.append(chunk) }
+            let crlf = Data("\r\n".utf8)
+            while !finished {
+                if expectingChunkCRLF {
+                    guard availableCount >= 2 else { return nil }
+                    cursor += 2
+                    expectingChunkCRLF = false
+                    compactIfNeeded()
+                }
+                if let rem = remainingInChunk {
+                    if availableCount == 0 { return nil }
+                    let take = min(rem, availableCount)
+                    output.append(pending[cursor..<(cursor + take)])
+                    cursor += take
+                    compactIfNeeded()
+                    if take == rem {
+                        remainingInChunk = nil
+                        expectingChunkCRLF = true
+                    } else {
+                        remainingInChunk = rem - take
+                        return nil
+                    }
+                } else {
+                    guard let lineEnd = pending.range(of: crlf, in: cursor..<pending.endIndex) else { return nil }
+                    let sizeStr = String(data: pending[cursor..<lineEnd.lowerBound], encoding: .utf8)?
+                        .split(separator: ";").first?.trimmingCharacters(in: .whitespaces) ?? ""
+                    guard let chunkSize = Int(sizeStr, radix: 16), chunkSize >= 0 else {
+                        finished = true
+                        return output
+                    }
+                    let afterLine = lineEnd.upperBound
+                    if chunkSize == 0 {
+                        if pending[afterLine...].starts(with: crlf) {
+                            let nextPos = afterLine + 2
+                            if nextPos < pending.endIndex {
+                                leftover = Data(pending[nextPos...])
+                            }
+                            pending.removeAll(keepingCapacity: false)
+                            cursor = 0
+                            finished = true
+                            return output
+                        } else if let endTrailers = pending.range(of: Data("\r\n\r\n".utf8), in: afterLine..<pending.endIndex) {
+                            let nextPos = endTrailers.upperBound
+                            if nextPos < pending.endIndex {
+                                leftover = Data(pending[nextPos...])
+                            }
+                            pending.removeAll(keepingCapacity: false)
+                            cursor = 0
+                            finished = true
+                            return output
+                        } else {
+                            return nil
+                        }
+                    } else {
+                        cursor = afterLine
+                        remainingInChunk = chunkSize
+                        compactIfNeeded()
+                    }
+                }
+            }
+            return output
+        }
+
+        mutating func finishTruncated() -> Data {
+            finished = true
+            pending.removeAll(keepingCapacity: false)
+            return output
+        }
+    }
+
+    private func readChunkedBody(conn: NWConnection, decoder: ChunkedDecoder, done: @escaping (Data, Data) -> Void) {
+        var dec = decoder
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 262_144) { [weak self] data, _, isComplete, error in
             guard let self else { conn.cancel(); return }
-            var next = initial
-            if let data { next.append(data) }
-            if let decoded = Self.decodeChunked(next) {
-                done(decoded)
+            if error != nil { conn.cancel(); return }
+            if let data, let body = dec.append(data) {
+                done(body, dec.leftover)
             } else if isComplete {
-                done(next)
+                done(dec.finishTruncated(), Data())
             } else {
-                self.readChunkedBody(conn: conn, initial: next, done: done)
+                self.readChunkedBody(conn: conn, decoder: dec, done: done)
             }
         }
     }
 
     static func decodeChunked(_ raw: Data) -> Data? {
-        var out = Data()
-        var idx = raw.startIndex
-        let crlf = Data("\r\n".utf8)
-        while true {
-            guard let lineEnd = raw.range(of: crlf, in: idx..<raw.endIndex) else { return nil }
-            let sizeStr = String(data: raw[idx..<lineEnd.lowerBound], encoding: .utf8)?
-                .split(separator: ";").first?.trimmingCharacters(in: .whitespaces) ?? ""
-            guard let chunkSize = Int(sizeStr, radix: 16) else { return nil }
-            let dataStart = lineEnd.upperBound
-            if chunkSize == 0 {
-                return out
-            }
-            let dataEnd = dataStart + chunkSize
-            guard dataEnd + 2 <= raw.endIndex else { return nil }
-            out.append(raw[dataStart..<dataEnd])
-            idx = dataEnd + 2
-        }
+        var dec = ChunkedDecoder()
+        return dec.append(raw)
     }
 
+    /// Envoi zéro-copie : les en-têtes et le corps sont envoyés en lot sans dupliquer les gros fichiers en RAM.
     private func sendResponse(_ response: HTTPResponse, keepAlive: Bool, leftover: Data, on conn: NWConnection) {
         var head = "HTTP/1.1 \(response.status) \(response.reason)\r\n"
         head += "Server: mMTP-WebDAV/1.0\r\n"
@@ -255,20 +416,38 @@ final class WebDAVServer {
         }
         head += "\r\n"
         onDebugLog?("RESP \(response.status) len=\(response.body.count) keepAlive=\(keepAlive)")
-        var payload = Data(head.utf8)
-        payload.append(response.body)
+
+        let headData = Data(head.utf8)
+        let bodyData = response.body
+
         if keepAlive {
-            conn.send(content: payload, completion: .contentProcessed { [weak self] err in
-                if err != nil {
-                    conn.cancel()
+            conn.batch {
+                if bodyData.isEmpty {
+                    conn.send(content: headData, completion: .contentProcessed { [weak self] err in
+                        if err != nil { conn.cancel() }
+                        else { self?.receiveRequest(on: conn, buffer: leftover) }
+                    })
                 } else {
-                    self?.receiveRequest(on: conn, buffer: leftover)
+                    conn.send(content: headData, completion: .idempotent)
+                    conn.send(content: bodyData, completion: .contentProcessed { [weak self] err in
+                        if err != nil { conn.cancel() }
+                        else { self?.receiveRequest(on: conn, buffer: leftover) }
+                    })
                 }
-            })
+            }
         } else {
-            conn.send(content: payload, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
-                conn.cancel()
-            })
+            conn.batch {
+                if bodyData.isEmpty {
+                    conn.send(content: headData, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                        conn.cancel()
+                    })
+                } else {
+                    conn.send(content: headData, completion: .idempotent)
+                    conn.send(content: bodyData, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                        conn.cancel()
+                    })
+                }
+            }
         }
     }
 
@@ -291,7 +470,13 @@ final class WebDAVServer {
         }
         let pathOnly = normalizedTarget.split(separator: "?", maxSplits: 1).first.map(String.init) ?? normalizedTarget
         let decodedPath = pathOnly.removingPercentEncoding ?? pathOnly
+        if decodedPath.contains("\0") {
+            return HTTPResponse(status: 400, reason: "Bad Request")
+        }
         let components = decodedPath.split(separator: "/").map(String.init)
+        if components.contains(".") || components.contains("..") {
+            return HTTPResponse(status: 400, reason: "Bad Request")
+        }
 
         if !isAuthorized(headers: headers) {
             return HTTPResponse(status: 401, reason: "Unauthorized", headers: [
@@ -326,9 +511,9 @@ final class WebDAVServer {
         let relComponents = Array(components.dropFirst())
         let metaKey = "\(slug)/" + relComponents.joined(separator: "/")
 
-        // Gestion transparente des fichiers AppleDouble (._*) et .DS_Store en RAM
-        if let last = relComponents.last, Self.isMacOSMetadataName(last) {
-            return handleMacMetadata(method: method, key: metaKey, href: pathOnly, body: body)
+        // Gestion transparente des fichiers et dossiers métadonnées macOS (._*, .DS_Store, .TemporaryItems…) en RAM
+        if relComponents.contains(where: Self.isMacOSMetadataName) {
+            return handleMacMetadata(method: method, key: metaKey, href: pathOnly, headers: headers, body: body)
         }
 
         switch method {
@@ -347,7 +532,7 @@ final class WebDAVServer {
               </D:response>
             </D:multistatus>
             """
-            return HTTPResponse(status: 207, reason: "Multi-Status", headers: ["Content-Type": "application/xml; charset=utf-8"], body: Data(xml.utf8))
+            return HTTPResponse(status: 207, reason: "Multi-Status", headers: ["Content-Type": "text/xml; charset=\"utf-8\""], body: Data(xml.utf8))
 
         case "GET", "HEAD":
             return handleGet(share: share, relComponents: relComponents, headers: headers, headOnly: method == "HEAD")
@@ -367,25 +552,8 @@ final class WebDAVServer {
 
         case "LOCK":
             let token = "opaquelocktoken:\(UUID().uuidString.lowercased())"
-            stateLock.lock(); locks[metaKey] = token; stateLock.unlock()
-            let xml = """
-            <?xml version="1.0" encoding="utf-8"?>
-            <D:prop xmlns:D="DAV:">
-              <D:lockdiscovery><D:activelock>
-                <D:locktype><D:write/></D:locktype>
-                <D:lockscope><D:exclusive/></D:lockscope>
-                <D:depth>0</D:depth>
-                <D:timeout>Second-3600</D:timeout>
-                <D:locktoken><D:href>\(token)</D:href></D:locktoken>
-              </D:activelock></D:lockdiscovery>
-            </D:prop>
-            """
-            return HTTPResponse(
-                status: 200,
-                reason: "OK",
-                headers: ["Content-Type": "application/xml; charset=utf-8", "Lock-Token": "<\(token)>"],
-                body: Data(xml.utf8)
-            )
+            storeLock(key: metaKey, token: token)
+            return Self.lockOKResponse(token: token)
 
         case "UNLOCK":
             stateLock.lock(); locks.removeValue(forKey: metaKey); stateLock.unlock()
@@ -515,6 +683,9 @@ final class WebDAVServer {
                 }
                 parentHandle = parent.handle
             }
+            if (try? share.client.resolvePath(storageID: share.storageID, pathComponents: relComponents)) != nil {
+                return HTTPResponse(status: 405, reason: "Method Not Allowed")
+            }
             _ = try share.client.createFolder(storageID: share.storageID, parentHandle: parentHandle, name: folderName)
             onActivity?(.write, folderName, "MKCOL", 0)
             return HTTPResponse(status: 201, reason: "Created")
@@ -540,6 +711,7 @@ final class WebDAVServer {
     private func handleMove(share: WebDAVMountedShare, slug: String, relComponents: [String], destinationHeader: String) -> HTTPResponse {
         guard let destURL = URL(string: destinationHeader) else { return HTTPResponse(status: 400, reason: "Bad Request") }
         let destParts = destURL.path.split(separator: "/").map(String.init)
+        if destParts.contains(".") || destParts.contains("..") { return HTTPResponse(status: 400, reason: "Bad Request") }
         guard destParts.first == slug else { return HTTPResponse(status: 502, reason: "Bad Gateway") }
         let destRel = Array(destParts.dropFirst())
         guard let newName = destRel.last else { return HTTPResponse(status: 400, reason: "Bad Request") }
@@ -547,6 +719,16 @@ final class WebDAVServer {
         do {
             guard let source = try share.client.resolvePath(storageID: share.storageID, pathComponents: relComponents) else {
                 return HTTPResponse(status: 404, reason: "Not Found")
+            }
+            // Si la destination est une métadonnée macOS (ex. renommage d'un fichier temporaire vers .DS_Store), basculer en RAM
+            if destRel.contains(where: Self.isMacOSMetadataName) {
+                let data = (try? share.client.readObject(handle: source.handle, offset: 0, length: nil)) ?? Data()
+                try? share.client.deleteObject(handle: source.handle, storageID: share.storageID, parentHandle: source.parentHandle)
+                let destKey = "\(slug)/" + destRel.joined(separator: "/")
+                stateLock.lock()
+                storeMetadataLocked(key: destKey, data: data)
+                stateLock.unlock()
+                return HTTPResponse(status: 201, reason: "Created")
             }
             let newParentPath = Array(destRel.dropLast())
             let newParentHandle: UInt32
@@ -572,20 +754,114 @@ final class WebDAVServer {
         }
     }
 
-    private func handleMacMetadata(method: String, key: String, href: String, body: Data) -> HTTPResponse {
+    private func storeMetadataLocked(key: String, data: Data) {
+        if let old = macMetadataFiles[key] {
+            macMetadataBytes -= old.count
+            macMetadataOrder.removeAll { $0 == key }
+        }
+        macMetadataFiles[key] = data
+        macMetadataBytes += data.count
+        macMetadataOrder.append(key)
+
+        while (macMetadataFiles.count > Self.maxMetadataEntries || macMetadataBytes > Self.maxMetadataTotalBytes),
+              let oldest = macMetadataOrder.first {
+            macMetadataOrder.removeFirst()
+            if let evicted = macMetadataFiles.removeValue(forKey: oldest) {
+                macMetadataBytes -= evicted.count
+            }
+        }
+    }
+
+    private func storeLock(key: String, token: String) {
+        stateLock.lock()
+        if locks.count >= Self.maxMetadataEntries {
+            locks.removeAll(keepingCapacity: true)
+        }
+        locks[key] = token
+        stateLock.unlock()
+    }
+
+    private static func lockOKResponse(token: String) -> HTTPResponse {
+        let xml = """
+        <?xml version="1.0" encoding="utf-8"?>
+        <D:prop xmlns:D="DAV:">
+          <D:lockdiscovery><D:activelock>
+            <D:locktype><D:write/></D:locktype>
+            <D:lockscope><D:exclusive/></D:lockscope>
+            <D:depth>0</D:depth>
+            <D:timeout>Second-3600</D:timeout>
+            <D:locktoken><D:href>\(token)</D:href></D:locktoken>
+          </D:activelock></D:lockdiscovery>
+        </D:prop>
+        """
+        return HTTPResponse(
+            status: 200,
+            reason: "OK",
+            headers: ["Content-Type": "text/xml; charset=\"utf-8\"", "Lock-Token": "<\(token)>"],
+            body: Data(xml.utf8)
+        )
+    }
+
+    private func handleMacMetadata(method: String, key: String, href: String, headers: [String: String], body: Data) -> HTTPResponse {
         stateLock.lock(); defer { stateLock.unlock() }
         switch method {
         case "PUT":
-            macMetadataFiles[key] = body
+            storeMetadataLocked(key: key, data: body)
+            return HTTPResponse(status: 201, reason: "Created")
+        case "MKCOL":
+            storeMetadataLocked(key: key, data: Data())
             return HTTPResponse(status: 201, reason: "Created")
         case "GET", "HEAD":
             guard let data = macMetadataFiles[key] else { return HTTPResponse(status: 404, reason: "Not Found") }
-            return HTTPResponse(status: 200, reason: "OK", body: method == "HEAD" ? Data() : data)
+            return HTTPResponse(
+                status: 200,
+                reason: "OK",
+                headers: [
+                    "Content-Length": "\(data.count)",
+                    "Last-Modified": Self.rfc1123(Date()),
+                    "ETag": "\"meta-\(data.count)\""
+                ],
+                body: method == "HEAD" ? Data() : data
+            )
         case "DELETE":
-            macMetadataFiles.removeValue(forKey: key)
+            if let removed = macMetadataFiles.removeValue(forKey: key) {
+                macMetadataBytes -= removed.count
+            }
+            let prefix = key + "/"
+            for k in macMetadataFiles.keys where k.hasPrefix(prefix) {
+                if let removed = macMetadataFiles.removeValue(forKey: k) {
+                    macMetadataBytes -= removed.count
+                }
+            }
+            macMetadataOrder.removeAll { $0 == key || $0.hasPrefix(prefix) }
             return HTTPResponse(status: 204, reason: "No Content")
+        case "MOVE":
+            if let dest = headers["destination"], let destURL = URL(string: dest) {
+                let destParts = destURL.path.split(separator: "/").map(String.init)
+                if !destParts.contains(".") && !destParts.contains("..") {
+                    let destKey = destParts.joined(separator: "/")
+                    if let existing = macMetadataFiles.removeValue(forKey: key) {
+                        macMetadataBytes -= existing.count
+                        macMetadataOrder.removeAll { $0 == key }
+                        storeMetadataLocked(key: destKey, data: existing)
+                    }
+                }
+            }
+            return HTTPResponse(status: 201, reason: "Created")
+        case "PROPPATCH":
+            let xml = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <D:multistatus xmlns:D="DAV:">
+              <D:response>
+                <D:href>\(Self.xmlEscape(href))</D:href>
+                <D:propstat><D:prop/><D:status>HTTP/1.1 200 OK</D:status></D:propstat>
+              </D:response>
+            </D:multistatus>
+            """
+            return HTTPResponse(status: 207, reason: "Multi-Status", headers: ["Content-Type": "text/xml; charset=\"utf-8\""], body: Data(xml.utf8))
         case "PROPFIND":
             guard let data = macMetadataFiles[key] else { return HTTPResponse(status: 404, reason: "Not Found") }
+            let now = Date()
             let xml = """
             <?xml version="1.0" encoding="utf-8"?>
             <D:multistatus xmlns:D="DAV:">
@@ -594,43 +870,48 @@ final class WebDAVServer {
                 <D:propstat><D:prop>
                   <D:resourcetype/>
                   <D:getcontentlength>\(data.count)</D:getcontentlength>
-                  <D:getlastmodified>\(Self.rfc1123(Date()))</D:getlastmodified>
+                  <D:creationdate>\(Self.iso8601(now))</D:creationdate>
+                  <D:getlastmodified>\(Self.rfc1123(now))</D:getlastmodified>
+                  <D:getetag>"meta-\(data.count)"</D:getetag>
                 </D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>
               </D:response>
             </D:multistatus>
             """
-            return HTTPResponse(status: 207, reason: "Multi-Status", headers: ["Content-Type": "application/xml; charset=utf-8"], body: Data(xml.utf8))
+            return HTTPResponse(status: 207, reason: "Multi-Status", headers: ["Content-Type": "text/xml; charset=\"utf-8\""], body: Data(xml.utf8))
         case "LOCK":
             let token = "opaquelocktoken:\(UUID().uuidString.lowercased())"
-            return HTTPResponse(status: 200, reason: "OK", headers: ["Lock-Token": "<\(token)>"])
+            if locks.count >= Self.maxMetadataEntries { locks.removeAll(keepingCapacity: true) }
+            locks[key] = token
+            return Self.lockOKResponse(token: token)
         case "UNLOCK":
+            locks.removeValue(forKey: key)
             return HTTPResponse(status: 204, reason: "No Content")
         default:
             return HTTPResponse(status: 404, reason: "Not Found")
         }
     }
 
+    /// Comparaison en temps constant de l'en-tête Authorization Basic.
     private func isAuthorized(headers: [String: String]) -> Bool {
-        guard let auth = headers["authorization"], auth.lowercased().hasPrefix("basic ") else {
-            return false
+        guard let auth = headers["authorization"] else { return false }
+        let provided = Array(auth.utf8)
+        let expected = expectedAuthHeader
+        guard provided.count == expected.count else { return false }
+        var diff: UInt8 = 0
+        for i in 0..<expected.count {
+            diff |= provided[i] ^ expected[i]
         }
-        let b64 = String(auth.dropFirst(6)).trimmingCharacters(in: .whitespaces)
-        guard let decoded = Data(base64Encoded: b64),
-              let pair = String(data: decoded, encoding: .utf8) else {
-            return false
-        }
-        return pair == "\(authUser):\(authPass)"
+        return diff == 0
     }
 
     static func isMacOSMetadataName(_ name: String) -> Bool {
         name.hasPrefix("._") || name == ".DS_Store" || name == ".TemporaryItems" || name == ".Trashes" || name == ".Spotlight-V100"
     }
 
-    // MARK: - XML & HTTP helpers
+    // MARK: - XML & HTTP helpers (sans allocation DateFormatter)
 
     static func davFolderResponse(href: String, modified: Date, quotaQuery: Bool) -> String {
         if quotaQuery {
-            // Contourne le bug macOS webdavfs (timeout interne de 90s sur les requêtes PROPFIND quota)
             return """
             <D:response>
               <D:href>\(xmlEscape(href))</D:href>
@@ -683,12 +964,42 @@ final class WebDAVServer {
         """
     }
 
+    private static let dayNames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+    private static let monthNames = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+    /// Format ISO-8601 UTC sans allocation `DateFormatter` (gmtime_r POSIX).
     static func iso8601(_ date: Date) -> String {
-        let df = DateFormatter()
-        df.locale = Locale(identifier: "en_US_POSIX")
-        df.timeZone = TimeZone(abbreviation: "GMT")
-        df.dateFormat = "yyyy-MM-dd'T'HH:mm:ss'Z'"
-        return df.string(from: date)
+        var t = time_t(date.timeIntervalSince1970)
+        var tmVal = tm()
+        gmtime_r(&t, &tmVal)
+        return String(
+            format: "%04d-%02d-%02dT%02d:%02d:%02dZ",
+            Int(tmVal.tm_year) + 1900,
+            Int(tmVal.tm_mon) + 1,
+            Int(tmVal.tm_mday),
+            Int(tmVal.tm_hour),
+            Int(tmVal.tm_min),
+            Int(tmVal.tm_sec)
+        )
+    }
+
+    /// Format HTTP RFC-1123 GMT sans allocation `DateFormatter` (gmtime_r POSIX).
+    static func rfc1123(_ date: Date) -> String {
+        var t = time_t(date.timeIntervalSince1970)
+        var tmVal = tm()
+        gmtime_r(&t, &tmVal)
+        let wday = dayNames[max(0, min(6, Int(tmVal.tm_wday)))]
+        let mon = monthNames[max(0, min(11, Int(tmVal.tm_mon)))]
+        return String(
+            format: "%@, %02d %@ %04d %02d:%02d:%02d GMT",
+            wday,
+            Int(tmVal.tm_mday),
+            mon,
+            Int(tmVal.tm_year) + 1900,
+            Int(tmVal.tm_hour),
+            Int(tmVal.tm_min),
+            Int(tmVal.tm_sec)
+        )
     }
 
     static func encodePath(_ components: [String], trailingSlash: Bool = false) -> String {
@@ -704,14 +1015,6 @@ final class WebDAVServer {
             .replacingOccurrences(of: "<", with: "&lt;")
             .replacingOccurrences(of: ">", with: "&gt;")
             .replacingOccurrences(of: "\"", with: "&quot;")
-    }
-
-    static func rfc1123(_ date: Date) -> String {
-        let df = DateFormatter()
-        df.locale = Locale(identifier: "en_US_POSIX")
-        df.timeZone = TimeZone(abbreviation: "GMT")
-        df.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
-        return df.string(from: date)
     }
 
     static func parseByteRange(_ header: String, totalSize: UInt64) -> (UInt64, UInt64)? {

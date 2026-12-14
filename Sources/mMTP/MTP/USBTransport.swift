@@ -7,8 +7,18 @@ protocol MTPTransport: AnyObject {
     func open() throws
     func close()
     func writeBulk(_ data: Data, timeoutMs: UInt32) throws
+    func writeBulkContainer(header: Data, payload: Data, timeoutMs: UInt32) throws
     func readBulk(maxLength: Int, timeoutMs: UInt32) throws -> Data
     func clearStall()
+}
+
+extension MTPTransport {
+    func writeBulkContainer(header: Data, payload: Data, timeoutMs: UInt32) throws {
+        var combined = Data(capacity: header.count + payload.count)
+        combined.append(header)
+        combined.append(payload)
+        try writeBulk(combined, timeoutMs: timeoutMs)
+    }
 }
 
 // MARK: - Helpers UUID IOKit USB
@@ -238,16 +248,73 @@ final class IOKitUSBTransport: MTPTransport {
         guard isOpen, let intf = interfaceInterface, let vtable = intf.pointee?.pointee else {
             throw MTPError.disconnected
         }
-        var mutable = data
-        let count = UInt32(mutable.count)
-        let kr: kern_return_t = mutable.withUnsafeMutableBytes { buf in
-            vtable.WritePipeTO(intf, pipeOut, buf.baseAddress, count, timeoutMs, timeoutMs)
-        }
-        if kr == kUSBTimeoutReturn { throw MTPError.timeout }
-        if kr != KERN_SUCCESS { throw MTPError.usbError(kr) }
+        let totalCount = data.count
+        let chunkLimit = 1024 * 1024 // 1 Mo par transfert IOKit (fiable pour les fichiers de 50-500 Mo sur USB 2.0)
+        var offset = 0
 
-        // Envoi ZLP si multiple exact du maxPacketSize
-        if count > 0 && count % UInt32(maxPacketOut) == 0 {
+        try data.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            while offset < totalCount {
+                let len = min(chunkLimit, totalCount - offset)
+                let ptr = UnsafeMutableRawPointer(mutating: base.advanced(by: offset))
+                let kr = vtable.WritePipeTO(intf, pipeOut, ptr, UInt32(len), timeoutMs, max(timeoutMs, 30_000))
+                if kr == kUSBTimeoutReturn { throw MTPError.timeout }
+                if kr != KERN_SUCCESS { throw MTPError.usbError(kr) }
+                offset += len
+            }
+        }
+
+        // Envoi d'un seul ZLP à la toute fin du conteneur MTP si la taille totale est un multiple exact du maxPacketSize
+        if totalCount > 0 && totalCount % Int(maxPacketOut) == 0 {
+            var empty: UInt8 = 0
+            _ = vtable.WritePipeTO(intf, pipeOut, &empty, 0, 2000, 2000)
+        }
+    }
+
+    /// Envoie un conteneur MTP (en-tête 12 octets + charge utile) sans dupliquer les gros fichiers en RAM.
+    /// Le premier bloc de 1 Mo combine l'en-tête et le début du payload pour respecter l'alignement USB Bulk (512/1024 octets),
+    /// puis le reste est envoyé directement depuis le buffer source par tranches de 1 Mo.
+    func writeBulkContainer(header: Data, payload: Data, timeoutMs: UInt32 = 30_000) throws {
+        guard isOpen, let intf = interfaceInterface, let vtable = intf.pointee?.pointee else {
+            throw MTPError.disconnected
+        }
+        if payload.isEmpty {
+            try writeBulk(header, timeoutMs: timeoutMs)
+            return
+        }
+
+        let chunkLimit = 1024 * 1024 // multiple exact de 512 et 1024 octets
+        let totalCount = header.count + payload.count
+        let firstPayloadCount = min(payload.count, max(0, chunkLimit - header.count))
+
+        var firstChunk = Data(capacity: header.count + firstPayloadCount)
+        firstChunk.append(header)
+        firstChunk.append(payload.prefix(firstPayloadCount))
+
+        try firstChunk.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            let ptr = UnsafeMutableRawPointer(mutating: base)
+            let kr = vtable.WritePipeTO(intf, pipeOut, ptr, UInt32(firstChunk.count), timeoutMs, max(timeoutMs, 30_000))
+            if kr == kUSBTimeoutReturn { throw MTPError.timeout }
+            if kr != KERN_SUCCESS { throw MTPError.usbError(kr) }
+        }
+
+        var payloadOffset = firstPayloadCount
+        if payloadOffset < payload.count {
+            try payload.withUnsafeBytes { rawBuf in
+                guard let base = rawBuf.baseAddress else { return }
+                while payloadOffset < payload.count {
+                    let len = min(chunkLimit, payload.count - payloadOffset)
+                    let ptr = UnsafeMutableRawPointer(mutating: base.advanced(by: payloadOffset))
+                    let kr = vtable.WritePipeTO(intf, pipeOut, ptr, UInt32(len), timeoutMs, max(timeoutMs, 30_000))
+                    if kr == kUSBTimeoutReturn { throw MTPError.timeout }
+                    if kr != KERN_SUCCESS { throw MTPError.usbError(kr) }
+                    payloadOffset += len
+                }
+            }
+        }
+
+        if totalCount > 0 && totalCount % Int(maxPacketOut) == 0 {
             var empty: UInt8 = 0
             _ = vtable.WritePipeTO(intf, pipeOut, &empty, 0, 2000, 2000)
         }

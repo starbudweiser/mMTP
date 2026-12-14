@@ -41,6 +41,11 @@ final class AppStore: ObservableObject {
     private var devicePrefs: [String: DeviceBehaviorPrefs] = [:]
     private let hiddenLock = NSLock()
     private nonisolated(unsafe) var showHiddenByDevice: [String: Bool] = [:]
+    private let activityLock = NSLock()
+    private nonisolated(unsafe) var pendingActivities: [(ActivityEntry.Kind, String, String)] = []
+    private nonisolated(unsafe) var pendingBytes: UInt64 = 0
+    private nonisolated(unsafe) var activityFlushScheduled = false
+    private var lastThroughputTime: CFAbsoluteTime = 0
     private var updateTimer: Timer?
     private var demoMode = false
 
@@ -118,11 +123,22 @@ final class AppStore: ObservableObject {
 
     func startBridge() {
         webdav.onActivity = { [weak self] kind, name, detail, bytes in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.pushActivity(kind: kind, name: name, detail: detail)
+            guard let self else { return }
+            let shouldSchedule: Bool = self.activityLock.withLock {
+                self.pendingActivities.append((kind, name, detail))
+                if self.pendingActivities.count > 40 {
+                    self.pendingActivities.removeFirst(self.pendingActivities.count - 40)
+                }
                 if bytes > 0 {
-                    self.throughputMBps = max(1.0, Double(bytes) / (1024 * 1024) * 4.0)
+                    self.pendingBytes &+= UInt64(bytes)
+                }
+                if self.activityFlushScheduled { return false }
+                self.activityFlushScheduled = true
+                return true
+            }
+            if shouldSchedule {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+                    self?.flushPendingActivity()
                 }
             }
         }
@@ -419,6 +435,30 @@ final class AppStore: ObservableObject {
         }
         devicePrefs[deviceID] = devices[idx].behavior
         saveDevicePrefs()
+    }
+
+    private func flushPendingActivity() {
+        let (batch, bytes): ([(ActivityEntry.Kind, String, String)], UInt64) = activityLock.withLock {
+            let b = pendingActivities
+            let n = pendingBytes
+            pendingActivities.removeAll(keepingCapacity: true)
+            pendingBytes = 0
+            activityFlushScheduled = false
+            return (b, n)
+        }
+        guard !batch.isEmpty || bytes > 0 else { return }
+        if !batch.isEmpty {
+            let entries = batch.reversed().map { ActivityEntry(kind: $0.0, name: $0.1, detail: $0.2) }
+            activities.insert(contentsOf: entries, at: 0)
+            if activities.count > 40 { activities.removeLast(activities.count - 40) }
+        }
+        if bytes > 0 {
+            let now = CFAbsoluteTimeGetCurrent()
+            let dt = lastThroughputTime > 0 ? max(0.12, min(now - lastThroughputTime, 2.0)) : 0.12
+            lastThroughputTime = now
+            let instant = Double(bytes) / dt / (1024.0 * 1024.0)
+            throughputMBps = throughputMBps > 0 ? (throughputMBps * 0.4 + instant * 0.6) : instant
+        }
     }
 
     private func pushActivity(kind: ActivityEntry.Kind, name: String, detail: String) {

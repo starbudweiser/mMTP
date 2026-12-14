@@ -18,10 +18,50 @@ enum FinderMounter {
         }
     }
 
+    /// Démonte d'anciens volumes WebDAV `127.0.0.1` dont le port ne répond plus (évite les doublons `-1` et timeouts Finder).
+    static func cleanupStaleMounts(matchingSlug slug: String) {
+        let (_, output) = runProcess("/sbin/mount", [])
+        for line in output.components(separatedBy: .newlines) {
+            // Exemple : http://127.0.0.1:52190/huion-note-e/ on /Volumes/huion-note-e (webdav, ...)
+            guard line.hasPrefix("http://127.0.0.1:"),
+                  let onRange = line.range(of: " on "),
+                  let parenRange = line.range(of: " (webdav") else { continue }
+            let urlStr = String(line[..<onRange.lowerBound])
+            let mountPath = String(line[onRange.upperBound..<parenRange.lowerBound])
+            guard let url = URL(string: urlStr),
+                  let port = url.port,
+                  url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")) == slug else { continue }
+            if !isLocalPortListening(UInt16(port)) {
+                _ = runProcess("/usr/sbin/diskutil", ["unmount", "force", mountPath])
+            }
+        }
+    }
+
+    private static func isLocalPortListening(_ port: UInt16) -> Bool {
+        let s = socket(AF_INET, SOCK_STREAM, 0)
+        guard s >= 0 else { return false }
+        defer { close(s) }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        addr.sin_port = port.bigEndian
+        let res = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(s, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        return res == 0
+    }
+
     /// Monte une URL WebDAV locale dans `/Volumes/` et renvoie le point de montage réel.
     static func mount(webdavURL: URL, volumeName: String, user: String? = nil, password: String? = nil) async throws -> URL {
         try await withCheckedThrowingContinuation { cont in
             DispatchQueue.global(qos: .userInitiated).async {
+                let slug = webdavURL.lastPathComponent
+                if !slug.isEmpty {
+                    cleanupStaleMounts(matchingSlug: slug)
+                }
                 let openOpts = NSMutableDictionary()
                 openOpts[kNAUIOptionKey as String] = kNAUIOptionNoUI as String
                 openOpts[kNetFSAllowLoopbackKey as String] = true
