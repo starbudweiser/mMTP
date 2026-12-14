@@ -203,25 +203,32 @@ enum MTPBinaryWriter {
         return d
     }
 
-    /// Parseur PTP ISO (`yyyyMMdd'T'HHmmss[Z]`) sans allocation `DateFormatter`.
+    /// Parseur PTP ISO (`yyyyMMdd'T'HHmmss[Z]`) sans allocation `DateFormatter` ni `Array`.
     static func parsePTPDate(_ s: String) -> Date {
-        let bytes = Array(s.utf8)
-        guard bytes.count >= 15, bytes[8] == 0x54 else { return Date() } // 'T'
-        func digits(_ start: Int, _ len: Int) -> Int32? {
+        let utf8 = s.utf8
+        guard utf8.count >= 15 else { return Date() }
+        var idx = utf8.startIndex
+        func nextByte() -> UInt8 {
+            let b = utf8[idx]
+            idx = utf8.index(after: idx)
+            return b
+        }
+        func digits(_ len: Int) -> Int32? {
             var v: Int32 = 0
-            for i in start..<(start + len) {
-                let b = bytes[i]
+            for _ in 0..<len {
+                let b = nextByte()
                 guard b >= 0x30 && b <= 0x39 else { return nil }
                 v = v * 10 + Int32(b - 0x30)
             }
             return v
         }
-        guard let year = digits(0, 4),
-              let month = digits(4, 2), (1...12).contains(month),
-              let day = digits(6, 2), (1...31).contains(day),
-              let hour = digits(9, 2), (0...23).contains(hour),
-              let minute = digits(11, 2), (0...59).contains(minute),
-              let second = digits(13, 2), (0...60).contains(second) else {
+        guard let year = digits(4),
+              let month = digits(2), (1...12).contains(month),
+              let day = digits(2), (1...31).contains(day),
+              nextByte() == 0x54, // 'T'
+              let hour = digits(2), (0...23).contains(hour),
+              let minute = digits(2), (0...59).contains(minute),
+              let second = digits(2), (0...60).contains(second) else {
             return Date()
         }
         var t = tm()
@@ -232,7 +239,8 @@ enum MTPBinaryWriter {
         t.tm_min = minute
         t.tm_sec = second
         t.tm_isdst = -1
-        let isUTC = bytes.last == 0x5A || bytes.last == 0x7A // 'Z' / 'z'
+        let lastByte = utf8.last
+        let isUTC = lastByte == 0x5A || lastByte == 0x7A // 'Z' / 'z'
         let epoch = isUTC ? timegm(&t) : mktime(&t)
         return epoch == -1 ? Date() : Date(timeIntervalSince1970: TimeInterval(epoch))
     }
@@ -258,7 +266,7 @@ final class MTPClient: MTPClientProtocol {
         let fetchedAt: Date
     }
     private var dirCache: [CacheKey: CacheEntry] = [:]
-    private let cacheTTL: TimeInterval = 15.0
+    private let cacheTTL: TimeInterval = 30.0
     private let maxCacheEntries = 256
 
     init(transport: MTPTransport) {
@@ -849,32 +857,60 @@ final class MTPClient: MTPClientProtocol {
 
                 let expectedPayload = totalLen - 12
 
-                // Lire l'intégralité du conteneur courant et conserver tout surplus (ex. Data + Response coalescés)
-                var payload = Data()
-                if expectedPayload > 0 {
-                    payload.reserveCapacity(min(expectedPayload, 64 * 1024 * 1024))
-                }
-                if first.count > 12 {
-                    let takeEnd = min(first.count, totalLen)
-                    payload.append(first[12..<takeEnd])
-                }
-                if first.count > totalLen {
-                    pendingIn = Data(first[totalLen..<first.count])
-                }
-                while payload.count < expectedPayload {
-                    let remaining = expectedPayload - payload.count
-                    // Toujours aligner maxLength sur un multiple de maxPacketIn (512/1024 o) pour éviter kIOReturnOverrun sous IOKit XHCI
-                    let rawWant = min(remaining, 262_144)
-                    let alignedWant = ((rawWant + maxPkt - 1) / maxPkt) * maxPkt
-                    let chunk = try transport.readBulk(maxLength: alignedWant, timeoutMs: readTimeoutMs)
-                    if chunk.isEmpty {
-                        throw MTPError.protocolError(MTPResponseCode.incompleteTransfer.rawValue)
+                // Lire l'intégralité du conteneur courant en zéro-copie directe (avec surplus éventuel conservé dans pendingIn)
+                let payload: Data
+                if expectedPayload == 0 {
+                    payload = Data()
+                    if first.count > totalLen {
+                        pendingIn = Data(first[totalLen..<first.count])
                     }
-                    if chunk.count > remaining {
-                        payload.append(chunk[0..<remaining])
-                        pendingIn = Data(chunk[remaining..<chunk.count])
+                } else {
+                    let initialCopy = first.count > 12 ? min(first.count - 12, expectedPayload) : 0
+                    if first.count > totalLen {
+                        pendingIn = Data(first[totalLen..<first.count])
+                    }
+                    if initialCopy == expectedPayload {
+                        payload = Data(first[12..<(12 + expectedPayload)])
                     } else {
-                        payload.append(chunk)
+                        // Pré-allouer un tampon aligné (avec marge maxPkt pour éviter tout dépassement sur la dernière lecture alignée)
+                        let allocSize = expectedPayload + maxPkt
+                        let rawBuf = UnsafeMutableRawPointer.allocate(byteCount: allocSize, alignment: 64)
+                        var received = 0
+                        do {
+                            if initialCopy > 0 {
+                                first.withUnsafeBytes { src in
+                                    if let base = src.baseAddress {
+                                        rawBuf.copyMemory(from: base.advanced(by: 12), byteCount: initialCopy)
+                                    }
+                                }
+                                received = initialCopy
+                            }
+                            while received < expectedPayload {
+                                let remaining = expectedPayload - received
+                                // Toujours aligner maxLength sur un multiple de maxPacketIn (512/1024 o) pour éviter kIOReturnOverrun sous IOKit XHCI
+                                let rawWant = min(remaining, 524_288)
+                                let alignedWant = ((rawWant + maxPkt - 1) / maxPkt) * maxPkt
+                                let n = try transport.readBulkInto(
+                                    rawBuf.advanced(by: received),
+                                    maxLength: alignedWant,
+                                    timeoutMs: readTimeoutMs
+                                )
+                                if n == 0 {
+                                    throw MTPError.protocolError(MTPResponseCode.incompleteTransfer.rawValue)
+                                }
+                                if n > remaining {
+                                    let extra = n - remaining
+                                    pendingIn = Data(bytes: rawBuf.advanced(by: expectedPayload), count: extra)
+                                    received = expectedPayload
+                                } else {
+                                    received += n
+                                }
+                            }
+                            payload = Data(bytesNoCopy: rawBuf, count: expectedPayload, deallocator: .custom { ptr, _ in ptr.deallocate() })
+                        } catch {
+                            rawBuf.deallocate()
+                            throw error
+                        }
                     }
                 }
 

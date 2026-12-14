@@ -15,6 +15,7 @@ struct WebDAVMountedShare {
 /// Serveur HTTP/1.1 + WebDAV (RFC 4918) écoutant uniquement sur 127.0.0.1 pour le Finder macOS.
 final class WebDAVServer {
     private static let maxHeaderBytes = 64 * 1024               // 64 Ko max d'en-têtes HTTP
+    private static let maxControlBodyBytes = 1024 * 1024        // 1 Mo max pour PROPFIND/PROPPATCH/LOCK
     private static let maxBodyBytes = Int(UInt32.max)           // Limite MTP 32 bits (~4 Go)
     private static let maxConcurrentConnections = 64
     private static let maxMetadataEntries = 512
@@ -56,7 +57,9 @@ final class WebDAVServer {
 
     func start(preferredPort: UInt16?) throws -> UInt16 {
         stop()
-        let params = NWParameters.tcp
+        let tcpOptions = NWProtocolTCP.Options()
+        tcpOptions.noDelay = true // Supprime les délais Nagle (40 ms) sur les échanges WebDAV (PROPFIND/MKCOL/LOCK/MOVE)
+        let params = NWParameters(tls: nil, tcp: tcpOptions)
         params.allowLocalEndpointReuse = true
         params.requiredLocalEndpoint = NWEndpoint.hostPort(
             host: .ipv4(.loopback),
@@ -226,16 +229,38 @@ final class WebDAVServer {
         let rawTarget = String(parts[1])
         var headers: [String: String] = [:]
         headers.reserveCapacity(lines.count)
+        var duplicateContentLength = false
         for line in lines.dropFirst() {
             if let colon = line.firstIndex(of: ":") {
                 let k = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
                 let v = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                if k == "content-length", let prev = headers[k], prev != v {
+                    duplicateContentLength = true
+                }
                 headers[k] = v
             }
         }
+        if duplicateContentLength {
+            sendResponse(HTTPResponse(status: 400, reason: "Bad Request"), keepAlive: false, leftover: Data(), on: conn)
+            return
+        }
+        if let host = headers["host"], !Self.isAllowedLoopbackHost(host) {
+            sendResponse(HTTPResponse(status: 403, reason: "Forbidden"), keepAlive: false, leftover: Data(), on: conn)
+            return
+        }
 
-        let contentLength = Int(headers["content-length"] ?? "0") ?? 0
-        if contentLength < 0 || contentLength > Self.maxBodyBytes {
+        let contentLength: Int
+        if let clRaw = headers["content-length"] {
+            guard let parsed = Int(clRaw), parsed >= 0 else {
+                sendResponse(HTTPResponse(status: 400, reason: "Bad Request"), keepAlive: false, leftover: Data(), on: conn)
+                return
+            }
+            contentLength = parsed
+        } else {
+            contentLength = 0
+        }
+        let bodyLimit = (method == "PUT") ? Self.maxBodyBytes : Self.maxControlBodyBytes
+        if contentLength > bodyLimit {
             sendResponse(HTTPResponse(status: 413, reason: "Payload Too Large"), keepAlive: false, leftover: Data(), on: conn)
             return
         }
@@ -252,24 +277,24 @@ final class WebDAVServer {
         if isChunked {
             let chunkedAcc = ChunkedAccumulator()
             if let body = chunkedAcc.decoder.append(existingBody) {
-                let resp = self.processRequest(method: method, rawTarget: rawTarget, headers: headers, body: body)
+                let resp = autoreleasepool { self.processRequest(method: method, rawTarget: rawTarget, headers: headers, body: body) }
                 self.sendResponse(resp, keepAlive: shouldKeepAlive, leftover: chunkedAcc.decoder.leftover, on: conn)
             } else {
-                self.readChunkedBody(conn: conn, acc: chunkedAcc) { body, leftover in
-                    let resp = self.processRequest(method: method, rawTarget: rawTarget, headers: headers, body: body)
+                self.readChunkedBody(conn: conn, acc: chunkedAcc, maxBytes: bodyLimit) { body, leftover in
+                    let resp = autoreleasepool { self.processRequest(method: method, rawTarget: rawTarget, headers: headers, body: body) }
                     self.sendResponse(resp, keepAlive: shouldKeepAlive, leftover: leftover, on: conn)
                 }
             }
         } else if existingBody.count < contentLength {
-            let bodyAcc = FixedBodyAccumulator(capacity: min(contentLength, 64 * 1024 * 1024), initial: existingBody)
+            let bodyAcc = FixedBodyAccumulator(capacity: min(contentLength, 256 * 1024 * 1024), initial: existingBody)
             self.readFixedBody(conn: conn, acc: bodyAcc, targetLength: contentLength) { body, leftover in
-                let resp = self.processRequest(method: method, rawTarget: rawTarget, headers: headers, body: body)
+                let resp = autoreleasepool { self.processRequest(method: method, rawTarget: rawTarget, headers: headers, body: body) }
                 self.sendResponse(resp, keepAlive: shouldKeepAlive, leftover: leftover, on: conn)
             }
         } else {
             let body = contentLength > 0 ? Data(existingBody.prefix(contentLength)) : Data()
             let leftover = contentLength < existingBody.count ? Data(existingBody.dropFirst(contentLength)) : Data()
-            let resp = self.processRequest(method: method, rawTarget: rawTarget, headers: headers, body: body)
+            let resp = autoreleasepool { self.processRequest(method: method, rawTarget: rawTarget, headers: headers, body: body) }
             self.sendResponse(resp, keepAlive: shouldKeepAlive, leftover: leftover, on: conn)
         }
     }
@@ -285,10 +310,11 @@ final class WebDAVServer {
 
     private final class ChunkedAccumulator {
         var decoder = ChunkedDecoder()
+        var totalReceived: Int = 0
     }
 
     private func readFixedBody(conn: NWConnection, acc: FixedBodyAccumulator, targetLength: Int, done: @escaping (Data, Data) -> Void) {
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 262_144) { [weak self] data, _, isComplete, error in
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 1_048_576) { [weak self] data, _, isComplete, error in
             guard let self else { conn.cancel(); return }
             if error != nil { conn.cancel(); return }
             if let data { acc.data.append(data) }
@@ -404,17 +430,26 @@ final class WebDAVServer {
         }
     }
 
-    private func readChunkedBody(conn: NWConnection, acc: ChunkedAccumulator, done: @escaping (Data, Data) -> Void) {
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 262_144) { [weak self] data, _, isComplete, error in
+    private func readChunkedBody(conn: NWConnection, acc: ChunkedAccumulator, maxBytes: Int, done: @escaping (Data, Data) -> Void) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 1_048_576) { [weak self] data, _, isComplete, error in
             guard let self else { conn.cancel(); return }
             if error != nil { conn.cancel(); return }
-            if let data, let body = acc.decoder.append(data) {
-                done(body, acc.decoder.leftover)
-            } else if isComplete {
+            if let data {
+                acc.totalReceived += data.count
+                if acc.totalReceived > maxBytes {
+                    self.sendResponse(HTTPResponse(status: 413, reason: "Payload Too Large"), keepAlive: false, leftover: Data(), on: conn)
+                    return
+                }
+                if let body = acc.decoder.append(data) {
+                    done(body, acc.decoder.leftover)
+                    return
+                }
+            }
+            if isComplete {
                 // Flux chunked interrompu avant le terminateur 0\r\n\r\n : ne pas écrire un fichier tronqué
                 conn.cancel()
             } else {
-                self.readChunkedBody(conn: conn, acc: acc, done: done)
+                self.readChunkedBody(conn: conn, acc: acc, maxBytes: maxBytes, done: done)
             }
         }
     }
@@ -601,6 +636,7 @@ final class WebDAVServer {
                 )
                 if depth != "0" {
                     let children = try share.client.listChildren(storageID: share.storageID, parentHandle: MTPClient.rootParentHandle)
+                    responsesXML.reserveCapacity(responsesXML.utf8.count + children.count * 512)
                     for item in children where showHidden || !item.filename.hasPrefix(".") {
                         responsesXML += Self.davItemResponse(slug: share.slug, parentPath: [], item: item)
                     }
@@ -612,6 +648,7 @@ final class WebDAVServer {
                 responsesXML += Self.davItemResponse(slug: share.slug, parentPath: Array(relComponents.dropLast()), item: target)
                 if target.isFolder && depth != "0" {
                     let children = try share.client.listChildren(storageID: share.storageID, parentHandle: target.handle)
+                    responsesXML.reserveCapacity(responsesXML.utf8.count + children.count * 512)
                     for item in children where showHidden || !item.filename.hasPrefix(".") {
                         responsesXML += Self.davItemResponse(slug: share.slug, parentPath: relComponents, item: item)
                     }
@@ -741,6 +778,9 @@ final class WebDAVServer {
         let destRawPath: String
         if destinationHeader.lowercased().hasPrefix("http://") || destinationHeader.lowercased().hasPrefix("https://") {
             guard let destURL = URL(string: destinationHeader) else { return HTTPResponse(status: 400, reason: "Bad Request") }
+            if let host = destURL.host, !Self.isAllowedLoopbackHost(host) {
+                return HTTPResponse(status: 502, reason: "Bad Gateway")
+            }
             destRawPath = destURL.path
         } else {
             let trimmed = destinationHeader.split(separator: "?", maxSplits: 1).first.map(String.init) ?? destinationHeader
@@ -944,6 +984,13 @@ final class WebDAVServer {
         default:
             return HTTPResponse(status: 404, reason: "Not Found")
         }
+    }
+
+    /// Bloque les attaques DNS rebinding : n'accepte que `127.0.0.1[:port]` ou `localhost[:port]`.
+    static func isAllowedLoopbackHost(_ hostHeader: String) -> Bool {
+        let lower = hostHeader.trimmingCharacters(in: .whitespaces).lowercased()
+        let hostOnly = lower.split(separator: ":", maxSplits: 1).first.map(String.init) ?? lower
+        return hostOnly == "127.0.0.1" || hostOnly == "localhost" || hostOnly == "[::1]"
     }
 
     /// Comparaison en temps constant de l'en-tête Authorization Basic.

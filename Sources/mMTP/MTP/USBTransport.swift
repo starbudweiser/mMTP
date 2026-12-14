@@ -11,6 +11,7 @@ protocol MTPTransport: AnyObject {
     func writeBulk(_ data: Data, timeoutMs: UInt32) throws
     func writeBulkContainer(header: Data, payload: Data, timeoutMs: UInt32) throws
     func readBulk(maxLength: Int, timeoutMs: UInt32) throws -> Data
+    func readBulkInto(_ buffer: UnsafeMutableRawPointer, maxLength: Int, timeoutMs: UInt32) throws -> Int
     func clearStall()
     func mtpClassReset()
     func resetAndDrain()
@@ -29,6 +30,19 @@ extension MTPTransport {
         combined.append(header)
         combined.append(payload)
         try writeBulk(combined, timeoutMs: timeoutMs)
+    }
+
+    func readBulkInto(_ buffer: UnsafeMutableRawPointer, maxLength: Int, timeoutMs: UInt32) throws -> Int {
+        let data = try readBulk(maxLength: maxLength, timeoutMs: timeoutMs)
+        let n = min(data.count, maxLength)
+        if n > 0 {
+            data.withUnsafeBytes { raw in
+                if let base = raw.baseAddress {
+                    buffer.copyMemory(from: base, byteCount: n)
+                }
+            }
+        }
+        return n
     }
 
     func mtpClassReset() {}
@@ -283,7 +297,7 @@ final class IOKitUSBTransport: MTPTransport {
             throw MTPError.disconnected
         }
         let totalCount = data.count
-        let chunkLimit = 65_536 // 64 Ko : aligné sur les buffers DMA USB 2.0 / Android f_mtp
+        let chunkLimit = 262_144 // 256 Ko : 4x moins d'appels IPC IOKit, optimal sur USB 2.0/3.0
         var offset = 0
 
         try data.withUnsafeBytes { rawBuf in
@@ -306,8 +320,8 @@ final class IOKitUSBTransport: MTPTransport {
     }
 
     /// Envoie un conteneur MTP (en-tête 12 octets + charge utile) sans dupliquer les gros fichiers en RAM.
-    /// Le premier bloc de 64 Ko combine l'en-tête et le début du payload pour respecter l'alignement USB Bulk (512/1024 octets),
-    /// puis le reste est envoyé directement depuis le buffer source par tranches de 64 Ko.
+    /// Le premier bloc de 256 Ko combine l'en-tête et le début du payload pour respecter l'alignement USB Bulk (512/1024 octets),
+    /// puis le reste est envoyé directement depuis le buffer source par tranches de 256 Ko.
     func writeBulkContainer(header: Data, payload: Data, timeoutMs: UInt32 = 30_000) throws {
         guard isOpen, let intf = interfaceInterface, let vtable = intf.pointee?.pointee else {
             throw MTPError.disconnected
@@ -317,7 +331,7 @@ final class IOKitUSBTransport: MTPTransport {
             return
         }
 
-        let chunkLimit = 65_536 // 64 Ko : multiple exact de 512 et 1024 octets, stable sur USB 2.0 Android/MediaTek
+        let chunkLimit = 262_144 // 256 Ko : multiple exact de 512/1024/16384 o, pipeline USB 2.0 saturé sans surcharger le DMA
         let totalCount = header.count + payload.count
         let firstPayloadCount = min(payload.count, max(0, chunkLimit - header.count))
 
@@ -355,18 +369,26 @@ final class IOKitUSBTransport: MTPTransport {
     }
 
     func readBulk(maxLength: Int, timeoutMs: UInt32 = 15_000) throws -> Data {
+        let raw = UnsafeMutableRawPointer.allocate(byteCount: max(1, maxLength), alignment: 64)
+        do {
+            let received = try readBulkInto(raw, maxLength: maxLength, timeoutMs: timeoutMs)
+            return Data(bytesNoCopy: raw, count: received, deallocator: .custom { ptr, _ in ptr.deallocate() })
+        } catch {
+            raw.deallocate()
+            throw error
+        }
+    }
+
+    /// Lecture USB Bulk IN zéro-initialisation directement dans un tampon fourni par l'appelant.
+    func readBulkInto(_ buffer: UnsafeMutableRawPointer, maxLength: Int, timeoutMs: UInt32 = 15_000) throws -> Int {
         guard isOpen, let intf = interfaceInterface, let vtable = intf.pointee?.pointee else {
             throw MTPError.disconnected
         }
-        var buffer = Data(count: maxLength)
         var size = UInt32(maxLength)
-        let kr: kern_return_t = buffer.withUnsafeMutableBytes { buf in
-            vtable.ReadPipeTO(intf, pipeIn, buf.baseAddress, &size, timeoutMs, timeoutMs)
-        }
+        let kr = vtable.ReadPipeTO(intf, pipeIn, buffer, &size, timeoutMs, timeoutMs)
         if kr == kUSBTimeoutReturn { throw MTPError.timeout }
         if kr != KERN_SUCCESS { throw MTPError.usbError(kr) }
-        buffer.count = Int(size)
-        return buffer
+        return Int(size)
     }
 
     func clearStall() {

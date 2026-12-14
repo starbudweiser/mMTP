@@ -31,7 +31,7 @@ enum FinderMounter {
             guard let url = URL(string: urlStr),
                   let port = url.port,
                   url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")) == slug else { continue }
-            if !isLocalPortListening(UInt16(port)) {
+            if mountPath.hasPrefix("/Volumes/"), !isLocalPortListening(UInt16(port)) {
                 _ = runProcess("/usr/sbin/diskutil", ["unmount", "force", mountPath])
             }
         }

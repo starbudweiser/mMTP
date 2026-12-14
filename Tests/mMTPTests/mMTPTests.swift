@@ -441,6 +441,16 @@ final class mMTPTests: XCTestCase {
         let resp = server.processRequest(method: "PUT", rawTarget: "/huion/DCIM", headers: auth, body: Data("oops".utf8))
         XCTAssertEqual(resp.status, 405)
         XCTAssertNotNil(mock.objects[10]) // DCIM intact !
+
+        // Sécurité DNS rebinding / SSRF Host
+        XCTAssertTrue(WebDAVServer.isAllowedLoopbackHost("127.0.0.1:52234"))
+        XCTAssertTrue(WebDAVServer.isAllowedLoopbackHost("localhost:52234"))
+        XCTAssertFalse(WebDAVServer.isAllowedLoopbackHost("evil.example.com:52234"))
+
+        var evilMove = auth
+        evilMove["destination"] = "http://evil.example.com/huion/DCIM/Photo.JPG"
+        let badMove = server.processRequest(method: "MOVE", rawTarget: "/huion/DCIM/Photo.JPG", headers: evilMove, body: Data())
+        XCTAssertEqual(badMove.status, 502)
     }
 
     func testVersionCompare() {

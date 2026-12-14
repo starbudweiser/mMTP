@@ -90,7 +90,9 @@ final class Updater: ObservableObject {
             }
             guard let s = zip?["browser_download_url"] as? String,
                   let url = URL(string: s),
-                  url.scheme?.lowercased() == "https" else {
+                  url.scheme?.lowercased() == "https",
+                  let host = url.host?.lowercased(),
+                  host == "github.com" || host.hasSuffix(".githubusercontent.com") else {
                 throw UpdateError.noRelease
             }
             assetURL = url
@@ -164,6 +166,7 @@ final class Updater: ObservableObject {
         rm -rf -- "$WORK_DIR"
         """
         try body.write(to: script, atomically: true, encoding: .utf8)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/sh")
         p.arguments = [script.path, String(ProcessInfo.processInfo.processIdentifier), target, new.path, work.path]
