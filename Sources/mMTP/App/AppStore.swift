@@ -297,7 +297,7 @@ final class AppStore: ObservableObject {
         if devices[dIdx].volumes[vIdx].status.isMounted { return }
 
         if demoMode {
-            let name = devices[dIdx].descriptor.productName
+            let name = String(devices[dIdx].volumes[vIdx].webdavPath.dropFirst())
             devices[dIdx].volumes[vIdx].status = .mounted(URL(fileURLWithPath: "/Volumes/\(name)"))
             pushActivity(kind: .mount, name: "/Volumes/\(name) (NetFS)", detail: L.t("state.mounted"))
             onStatusChanged?()
@@ -578,8 +578,8 @@ final class AppStore: ObservableObject {
                 descriptor: huion,
                 connectionState: .ready,
                 volumes: [
-                    MTPVolumeState(id: "demo-huion-x50/1", deviceID: huion.id, storage: internalStorage, webdavPath: "/huion-x50-internal", status: .mounted(URL(fileURLWithPath: "/Volumes/Huion X50"))),
-                    MTPVolumeState(id: "demo-huion-x50/2", deviceID: huion.id, storage: sdStorage, webdavPath: "/huion-x50-sdcard", status: .available)
+                    MTPVolumeState(id: "demo-huion-x50/1", deviceID: huion.id, storage: internalStorage, webdavPath: "/huion-x50-1", status: .mounted(URL(fileURLWithPath: "/Volumes/huion-x50-1"))),
+                    MTPVolumeState(id: "demo-huion-x50/2", deviceID: huion.id, storage: sdStorage, webdavPath: "/huion-x50-2", status: .available)
                 ],
                 behavior: DeviceBehaviorPrefs(autoMount: true, openFinderOnMount: true, showHiddenFiles: false)
             ),
@@ -587,7 +587,7 @@ final class AppStore: ObservableObject {
                 descriptor: pixel,
                 connectionState: .ready,
                 volumes: [
-                    MTPVolumeState(id: "demo-pixel-9/1", deviceID: pixel.id, storage: pixelStorage, webdavPath: "/pixel-9-pro-internal", status: .available)
+                    MTPVolumeState(id: "demo-pixel-9/1", deviceID: pixel.id, storage: pixelStorage, webdavPath: "/pixel-9-pro", status: .available)
                 ],
                 behavior: DeviceBehaviorPrefs(autoMount: false, openFinderOnMount: true, showHiddenFiles: false)
             )
@@ -597,7 +597,7 @@ final class AppStore: ObservableObject {
         activities = [
             ActivityEntry(kind: .read, name: "Croquis_chapitre_4.CLIP", detail: ByteFormatter.format(24_600_000)),
             ActivityEntry(kind: .write, name: "Palette_aquarelle.PNG", detail: ByteFormatter.format(3_200_000)),
-            ActivityEntry(kind: .mount, name: "/Volumes/Huion X50 (NetFS)", detail: L.t("state.mounted")),
+            ActivityEntry(kind: .mount, name: "/Volumes/huion-x50-1 (NetFS)", detail: L.t("state.mounted")),
             ActivityEntry(kind: .usb, name: "Huion X50", detail: "MTP 1.1")
         ]
         onStatusChanged?()
