@@ -1,0 +1,15 @@
+{
+  "nom": "mMTP",
+  "lettre": 0,
+  "accent": "#188c4b",
+  "version": "1.0.2",
+  "date": ["26 décembre 2026", "December 26, 2026"],
+  "collection": "DESKTOP MAC TOOLKIT",
+  "auteurs": "Starbudweiser & Gemini (Google)",
+  "licence": "MIT",
+  "depot": "github.com/starbudweiser/mMTP",
+  "icone": "../../assets/icon-1024.png",
+  "img": "../img",
+  "sortie": "..",
+  "documents": ["presentation", "guide"]
+}
