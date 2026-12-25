@@ -37,7 +37,7 @@ L'icône Android verte indique le nombre de volumes montés. Son menu ouvre la f
 Le volume porte le nom de l'appareil, en minuscules avec des tirets, suivi d'un numéro s'il y a plusieurs stockages. Vous y copiez, créez des dossiers, renommez, déplacez et supprimez comme sur un disque.
 
 - La suppression est définitive : il n'y a pas de corbeille sur l'appareil.
-- Quand vous remplacez un fichier, l'ancien est supprimé avant l'écriture du nouveau. Gardez l'original sur le Mac jusqu'à la fin de la copie.
+- Quand vous remplacez un fichier, l'ancien n'est supprimé qu'une fois le nouveau écrit ; il faut la place pour les deux. Après une coupure, des fichiers commençant par `mmtp-new-` ou `mmtp-old-` peuvent rester sur l'appareil : vérifiez leur contenu avant de les supprimer.
 - Au-delà d'environ 4 Go, la copie est refusée ou échoue.
 - Chaque fichier transite par la mémoire du Mac.
 - La liste d'un dossier est gardée 30 secondes : un fichier créé sur la tablette peut mettre ce temps à apparaître.

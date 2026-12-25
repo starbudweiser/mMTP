@@ -66,12 +66,14 @@ d.add(title(("Fichiers", "Files"), ("Vos fichiers", "Your files")) +
       ("Fichiers", "Files"))
 d.add(title(("Précautions", "Precautions"), ("Avant de copier", "Before you copy")) +
       table((["Situation", "Ce qu'il faut savoir"], ["Situation", "What to know"]),
-            [(["Remplacer un fichier", "L'ancien est supprimé avant l'écriture du nouveau. Si la copie échoue, il est perdu : gardez l'original sur le Mac."],
-              ["Replacing a file", "The old one is deleted before the new one is written. If the copy fails, it is gone: keep the original on the Mac."]),
+            [(["Remplacer un fichier", "L'ancien n'est supprimé qu'une fois le nouveau écrit. Il faut la place pour les deux sur l'appareil."],
+              ["Replacing a file", "The old one is deleted only once the new one is written. The device needs room for both."]),
              (["Très gros fichier", "Au-delà d'environ 4 Go, la copie est refusée ou échoue."], ["Very large file", "Above about 4 GB the copy is refused or fails."]),
              (["Mémoire", "Le fichier transite en mémoire : prévoyez-en assez pour les gros."], ["Memory", "The file passes through memory: allow enough for large ones."]),
              (["Débrancher", "Éjectez d'abord. Quitter mMTP ou arrêter le pont pendant une copie l'interrompt."],
               ["Unplugging", "Eject first. Quitting mMTP or stopping the bridge during a copy interrupts it."])]) +
+      text("Après une coupure, des fichiers commençant par mmtp-new- ou mmtp-old- peuvent rester sur l'appareil : vérifiez leur contenu avant de les supprimer.",
+           "After an interruption, files starting with mmtp-new- or mmtp-old- may remain on the device: check their content before deleting them.") +
       note(("Si le câble est retiré sans éjection, mMTP démonte le volume. Un fichier en cours de copie est alors incomplet.",
             "If the cable is pulled without ejecting, mMTP unmounts the volume. A file being copied is then incomplete.")),
       ("Précautions", "Precautions"))

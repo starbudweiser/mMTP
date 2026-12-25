@@ -37,7 +37,7 @@ The green Android icon shows the number of mounted volumes. Its menu opens the w
 The volume is named after the device, in lowercase with hyphens, followed by a number when there are several storages. You copy, create folders, rename, move and delete as on a drive.
 
 - Deleting is final: the device has no Trash.
-- When you replace a file, the old one is deleted before the new one is written. Keep the original on the Mac until the copy ends.
+- When you replace a file, the old one is deleted only once the new one is written, so the device needs room for both. After an interruption, files starting with `mmtp-new-` or `mmtp-old-` may remain on the device: check their content before deleting them.
 - Above about 4 GB the copy is refused or fails.
 - Each file passes through the Mac's memory.
 - A folder listing is kept for 30 seconds: a file created on the tablet may take that long to show.
