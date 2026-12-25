@@ -515,4 +515,167 @@ final class mMTPTests: XCTestCase {
         L.overrideLanguage = .en
         XCTAssertTrue(ByteFormatter.format(2_000_000_000).contains("GB"))
     }
+
+    func testReplacingAFileNeverLosesTheOldContentOnFailure() throws {
+        // Envoi qui échoue : l'ancien reste, aucun reste provisoire
+        let failing = try FakeDevice.client()
+        failing.device.failSendObject = true
+        XCTAssertThrowsError(try failing.client.writeFile(storageID: 1, parentHandle: MTPClient.rootParentHandle, name: "a.txt", data: Data("NEW".utf8)))
+        XCTAssertEqual(failing.device.contents, ["a.txt": "OLD"])
+
+        // Cas normal
+        let ok = try FakeDevice.client()
+        _ = try ok.client.writeFile(storageID: 1, parentHandle: MTPClient.rootParentHandle, name: "a.txt", data: Data("NEW".utf8))
+        XCTAssertEqual(ok.device.contents, ["a.txt": "NEW"])
+
+        // Renommage final refusé : l'ancien est remis en place
+        let half = try FakeDevice.client()
+        half.device.refuseRenameTo = { $0 == "a.txt" && $1.hasPrefix("mmtp-new-") }
+        XCTAssertThrowsError(try half.client.writeFile(storageID: 1, parentHandle: MTPClient.rootParentHandle, name: "a.txt", data: Data("NEW".utf8)))
+        XCTAssertEqual(half.device.contents, ["a.txt": "OLD"])
+
+        // Appareil sans renommage : remplacement quand même, sans reste
+        let noRename = try FakeDevice.client()
+        noRename.device.refuseRenameTo = { _, _ in true }
+        _ = try noRename.client.writeFile(storageID: 1, parentHandle: MTPClient.rootParentHandle, name: "a.txt", data: Data("NEW".utf8))
+        XCTAssertEqual(noRename.device.contents, ["a.txt": "NEW"])
+
+        // Sans renommage, réécriture qui échoue : le nouveau contenu reste dans la copie provisoire
+        let worst = try FakeDevice.client()
+        worst.device.refuseRenameTo = { _, _ in true }
+        worst.device.failSendObjectNamed = "a.txt"
+        XCTAssertThrowsError(try worst.client.writeFile(storageID: 1, parentHandle: MTPClient.rootParentHandle, name: "a.txt", data: Data("NEW".utf8)))
+        XCTAssertEqual(Array(worst.device.contents.values), ["NEW"])
+    }
+
+    func testMovingOverAFileKeepsTheOldOneUntilTheMoveSucceeds() throws {
+        func move(_ setup: (FakeDevice) -> Void) throws -> (Int, [String: String]) {
+            let fake = try FakeDevice.client()
+            fake.device.add("b.txt", "SOURCE")
+            setup(fake.device)
+            let server = WebDAVServer()
+            server.registerShare(WebDAVMountedShare(
+                slug: "d", storageID: 1, displayName: "D", client: fake.client, showHiddenFiles: { false },
+                storageInfo: { MockMTPClient().storages[0] }
+            ))
+            let token = Data("\(server.authUser):\(server.authPass)".utf8).base64EncodedString()
+            let headers = ["authorization": "Basic \(token)", "destination": "/d/a.txt"]
+            let response = server.processRequest(method: "MOVE", rawTarget: "/d/b.txt", headers: headers, body: Data())
+            return (response.status, fake.device.contents)
+        }
+        let done = try move { _ in }
+        XCTAssertEqual(done.0, 204)
+        XCTAssertEqual(done.1, ["a.txt": "SOURCE"])
+
+        let refused = try move { $0.refuseRenameTo = { new, old in new == "a.txt" && old == "b.txt" } }
+        XCTAssertEqual(refused.0, 500)
+        XCTAssertEqual(refused.1, ["a.txt": "OLD", "b.txt": "SOURCE"])
+
+        let noRename = try move { $0.refuseRenameTo = { _, _ in true } }
+        XCTAssertEqual(noRename.0, 204)
+        XCTAssertEqual(noRename.1, ["a.txt": "SOURCE"])
+    }
+}
+
+/// Appareil MTP simulé au niveau des conteneurs USB (un seul dossier, la racine).
+final class FakeDevice: MTPTransport {
+    private var files: [UInt32: (name: String, data: Data)] = [:]
+    private var nextHandle: UInt32 = 10
+    private var reads: [Data] = []
+    private var pending: (op: UInt16, tx: UInt32, params: [UInt32])?
+    private var lastCreated: UInt32 = 0
+    var failSendObject = false
+    var failSendObjectNamed: String?
+    var refuseRenameTo: (_ new: String, _ old: String) -> Bool = { _, _ in false }
+
+    var contents: [String: String] {
+        Dictionary(uniqueKeysWithValues: files.values.map { ($0.name, String(decoding: $0.data, as: UTF8.self)) })
+    }
+
+    static func client() throws -> (client: MTPClient, device: FakeDevice) {
+        let device = FakeDevice()
+        device.add("a.txt", "OLD")
+        let client = MTPClient(transport: device)
+        try client.openSession()
+        return (client, device)
+    }
+
+    func add(_ name: String, _ content: String) {
+        files[nextHandle] = (name, Data(content.utf8)); nextHandle += 1
+    }
+
+    func open() throws {}
+    func close() {}
+    func clearStall() {}
+    func resetAndDrain() {}
+    func readBulk(maxLength: Int, timeoutMs: UInt32) throws -> Data {
+        guard !reads.isEmpty else { throw MTPError.timeout }
+        return reads.removeFirst()
+    }
+
+    func writeBulk(_ raw: Data, timeoutMs: UInt32) throws {
+        var r = MTPBinaryReader(data: Data(raw))
+        _ = r.readUInt32()
+        let type = r.readUInt16()!, code = r.readUInt16()!, tx = r.readUInt32()!
+        if type == MTPContainerType.command.rawValue {
+            var params: [UInt32] = []
+            while let p = r.readUInt32() { params.append(p) }
+            switch MTPOpCode(rawValue: code)! {
+            case .sendObjectInfo, .sendObject, .setObjectPropValue:
+                pending = (code, tx, params)
+            case .getObjectHandles:
+                var out = Data()
+                MTPBinaryWriter.append(UInt32(files.count), to: &out)
+                for h in files.keys.sorted() { MTPBinaryWriter.append(h, to: &out) }
+                send(out, code, tx); answer(tx)
+            case .getObjectInfo:
+                let f = files[params[0]]!
+                send(MTPBinaryWriter.makeObjectInfo(storageID: 1, formatCode: 0x3000, size: UInt32(f.data.count), parentHandle: 0, filename: f.name), code, tx)
+                answer(tx)
+            case .getObject:
+                send(files[params[0]]!.data, code, tx); answer(tx)
+            case .deleteObject:
+                files.removeValue(forKey: params[0]); answer(tx)
+            default:
+                answer(tx)
+            }
+            return
+        }
+        guard let command = pending else { return }
+        pending = nil
+        let payload = Data(raw.dropFirst(12))
+        switch MTPOpCode(rawValue: command.op)! {
+        case .sendObjectInfo:
+            var info = MTPBinaryReader(data: Data(payload.dropFirst(52)))
+            lastCreated = nextHandle; nextHandle += 1
+            files[lastCreated] = (info.readPTPString(), Data())
+            answer(command.tx, params: [1, 0, lastCreated])
+        case .sendObject:
+            if failSendObject || files[lastCreated]?.name == failSendObjectNamed {
+                answer(command.tx, code: MTPResponseCode.storeFull.rawValue)
+            } else {
+                files[lastCreated]?.data = payload
+                answer(command.tx)
+            }
+        default:
+            var name = MTPBinaryReader(data: payload)
+            let new = name.readPTPString(), handle = command.params[0]
+            if refuseRenameTo(new, files[handle]!.name) || files.values.contains(where: { $0.name == new }) {
+                answer(command.tx, code: MTPResponseCode.operationNotSupported.rawValue)
+            } else {
+                files[handle]?.name = new
+                answer(command.tx)
+            }
+        }
+    }
+
+    private func send(_ payload: Data, _ op: UInt16, _ tx: UInt32) {
+        reads.append(MTPBinaryWriter.makeContainer(type: .data, code: op, transactionID: tx, payload: payload))
+    }
+
+    private func answer(_ tx: UInt32, code: UInt16 = MTPResponseCode.ok.rawValue, params: [UInt32] = []) {
+        var out = Data()
+        for p in params { MTPBinaryWriter.append(p, to: &out) }
+        reads.append(MTPBinaryWriter.makeContainer(type: .response, code: code, transactionID: tx, payload: out))
+    }
 }

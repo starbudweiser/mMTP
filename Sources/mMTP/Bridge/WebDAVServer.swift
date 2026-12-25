@@ -840,7 +840,12 @@ final class WebDAVServer {
                 }
                 newParentHandle = folder.handle
             }
-            var replacedExisting = false
+            var replaced: MTPObjectInfo?
+            var backupName = ""
+            func rename(_ object: MTPObjectInfo, from: String, to: String, parent: UInt32) throws {
+                try share.client.renameOrMoveObject(handle: object.handle, storageID: share.storageID, oldParent: parent,
+                                                    newParent: parent, oldName: from, newName: to, isFolder: object.isFolder)
+            }
             if let existing = try share.client.resolvePath(storageID: share.storageID, pathComponents: destRel),
                existing.handle != source.handle {
                 guard overwrite else {
@@ -849,20 +854,41 @@ final class WebDAVServer {
                 if existing.isFolder && !source.isFolder {
                     return HTTPResponse(status: 405, reason: "Method Not Allowed")
                 }
-                try share.client.deleteObject(handle: existing.handle, storageID: share.storageID, parentHandle: existing.parentHandle)
-                replacedExisting = true
+                // L'ancien est mis de côté, et supprimé seulement quand le nouveau est à sa place
+                backupName = MTPClient.sideName("old", existing.filename)
+                do {
+                    try rename(existing, from: existing.filename, to: backupName, parent: existing.parentHandle)
+                    replaced = existing
+                } catch MTPError.protocolError where !source.isFolder && !existing.isFolder {
+                    // Appareil sans renommage : réécrire la destination puis supprimer la source
+                    let data = try share.client.readObject(handle: source.handle, offset: 0, length: nil)
+                    _ = try share.client.writeFile(storageID: share.storageID, parentHandle: newParentHandle, name: newName, data: data)
+                    try share.client.deleteObject(handle: source.handle, storageID: share.storageID, parentHandle: source.parentHandle)
+                    onActivity?(.write, newName, "MOVE", 0)
+                    return HTTPResponse(status: 204, reason: "No Content")
+                }
             }
-            try share.client.renameOrMoveObject(
-                handle: source.handle,
-                storageID: share.storageID,
-                oldParent: source.parentHandle,
-                newParent: newParentHandle,
-                oldName: source.filename,
-                newName: newName,
-                isFolder: source.isFolder
-            )
+            do {
+                try share.client.renameOrMoveObject(
+                    handle: source.handle,
+                    storageID: share.storageID,
+                    oldParent: source.parentHandle,
+                    newParent: newParentHandle,
+                    oldName: source.filename,
+                    newName: newName,
+                    isFolder: source.isFolder
+                )
+            } catch {
+                if let replaced {
+                    try? rename(replaced, from: backupName, to: replaced.filename, parent: replaced.parentHandle)
+                }
+                throw error
+            }
+            if let replaced {
+                try? share.client.deleteObject(handle: replaced.handle, storageID: share.storageID, parentHandle: replaced.parentHandle)
+            }
             onActivity?(.write, newName, "MOVE", 0)
-            return replacedExisting
+            return replaced != nil
                 ? HTTPResponse(status: 204, reason: "No Content")
                 : HTTPResponse(status: 201, reason: "Created")
         } catch {

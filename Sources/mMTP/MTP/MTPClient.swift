@@ -256,6 +256,8 @@ final class MTPClient: MTPClientProtocol {
     private var nextTxID: UInt32 = 1
     private var sessionOpen = false
     private var sessionDesynced = false
+    /// Objet créé par SendObjectInfo dont le contenu n'est pas encore confirmé.
+    private var pendingUploadHandle: UInt32?
 
     private struct CacheKey: Hashable {
         let storageID: UInt32
@@ -588,21 +590,81 @@ final class MTPClient: MTPClientProtocol {
         do {
             return try writeFileOnce(storageID: storageID, parentHandle: parentHandle, name: name, data: data)
         } catch {
-            guard sessionDesynced else { throw error }
+            let desynced = sessionDesynced
+            discardPendingUpload(storageID: storageID, parentHandle: parentHandle)
+            guard desynced else { throw error }
             try recoverSessionIfNeeded()
-            return try writeFileOnce(storageID: storageID, parentHandle: parentHandle, name: name, data: data)
+            do {
+                return try writeFileOnce(storageID: storageID, parentHandle: parentHandle, name: name, data: data)
+            } catch {
+                discardPendingUpload(storageID: storageID, parentHandle: parentHandle)
+                throw error
+            }
         }
     }
 
+    /// Nom provisoire sur l'appareil, assez court pour le système de fichiers Android (255 octets).
+    static func sideName(_ tag: String, _ name: String) -> String {
+        var tail = Substring(name)
+        while tail.utf8.count > 200 { tail = tail.dropFirst() }
+        return "mmtp-\(tag)-\(UUID().uuidString.prefix(8))-\(tail)"
+    }
+
+    /// Un fichier n'est remplacé qu'une fois son nouveau contenu entièrement écrit sur l'appareil.
     private func writeFileOnce(storageID: UInt32, parentHandle: UInt32, name: String, data: Data) throws -> MTPObjectInfo {
         let normalizedName = name.precomposedStringWithCanonicalMapping
-        // Supprimer l'existant si déjà présent (comportement PUT WebDAV), JAMAIS un dossier
-        if let existing = try listChildren(storageID: storageID, parentHandle: parentHandle).first(where: { $0.filename == normalizedName }) {
-            guard !existing.isFolder else {
-                throw MTPError.protocolError(MTPResponseCode.accessDenied.rawValue)
-            }
-            try deleteObject(handle: existing.handle, storageID: storageID, parentHandle: parentHandle)
+        let existing = try listChildren(storageID: storageID, parentHandle: parentHandle)
+            .first(where: { $0.filename == normalizedName })
+        guard let existing else {
+            return try uploadObject(storageID: storageID, parentHandle: parentHandle, name: normalizedName, data: data)
         }
+        // Comportement PUT WebDAV : remplacer un fichier, JAMAIS un dossier
+        guard !existing.isFolder else {
+            throw MTPError.protocolError(MTPResponseCode.accessDenied.rawValue)
+        }
+        // Fichier vide (le Finder en crée un avant d'envoyer le contenu) : rien à préserver
+        if existing.size == 0 {
+            try deleteObject(handle: existing.handle, storageID: storageID, parentHandle: parentHandle)
+            return try uploadObject(storageID: storageID, parentHandle: parentHandle, name: normalizedName, data: data)
+        }
+
+        let staged = try uploadObject(storageID: storageID, parentHandle: parentHandle,
+                                      name: Self.sideName("new", normalizedName), data: data)
+        func rename(_ object: MTPObjectInfo, _ from: String, to newName: String) throws {
+            try renameOrMoveObject(handle: object.handle, storageID: storageID, oldParent: parentHandle,
+                                   newParent: parentHandle, oldName: from, newName: newName, isFolder: false)
+        }
+        let backupName = Self.sideName("old", normalizedName)
+        do {
+            try rename(existing, normalizedName, to: backupName)
+        } catch MTPError.protocolError where !sessionDesynced {
+            // L'appareil ne sait pas renommer : la copie provisoire protège le nouveau contenu
+            // pendant que le fichier est réécrit sous son vrai nom.
+            try deleteObject(handle: existing.handle, storageID: storageID, parentHandle: parentHandle)
+            let final = try uploadObject(storageID: storageID, parentHandle: parentHandle, name: normalizedName, data: data)
+            try? deleteObject(handle: staged.handle, storageID: storageID, parentHandle: parentHandle)
+            return final
+        }
+        do {
+            try rename(staged, staged.filename, to: normalizedName)
+        } catch {
+            try? rename(existing, backupName, to: normalizedName)
+            try? deleteObject(handle: staged.handle, storageID: storageID, parentHandle: parentHandle)
+            throw error
+        }
+        try? deleteObject(handle: existing.handle, storageID: storageID, parentHandle: parentHandle)
+        return MTPObjectInfo(handle: staged.handle, storageID: storageID, formatCode: staged.formatCode,
+                             parentHandle: parentHandle, filename: normalizedName, size: staged.size,
+                             modificationDate: staged.modificationDate, creationDate: staged.creationDate)
+    }
+
+    private func discardPendingUpload(storageID: UInt32, parentHandle: UInt32) {
+        guard let handle = pendingUploadHandle else { return }
+        pendingUploadHandle = nil
+        try? deleteObject(handle: handle, storageID: storageID, parentHandle: parentHandle)
+    }
+
+    private func uploadObject(storageID: UInt32, parentHandle: UInt32, name normalizedName: String, data: Data) throws -> MTPObjectInfo {
         let parentParam = parentHandle == Self.rootParentHandle ? 0 : parentHandle
         let objInfo = MTPBinaryWriter.makeObjectInfo(
             storageID: storageID,
@@ -620,10 +682,12 @@ final class MTPClient: MTPClientProtocol {
         guard newHandle != 0, newHandle != Self.rootParentHandle, newHandle != parentHandle else {
             throw MTPError.invalidResponse
         }
+        pendingUploadHandle = newHandle
         let (sendCode, _, _) = try transaction(.sendObject, params: [], sendData: data)
         guard sendCode == MTPResponseCode.ok.rawValue else {
             throw MTPError.protocolError(sendCode)
         }
+        pendingUploadHandle = nil
         let created = MTPObjectInfo(
             handle: newHandle,
             storageID: storageID,
