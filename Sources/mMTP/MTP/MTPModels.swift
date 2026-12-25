@@ -198,6 +198,7 @@ enum ByteFormatter {
         Int64(min(bytes, UInt64(Int64.max))).formatted(ByteCountFormatStyle(
             style: .file,
             allowedUnits: [.kb, .mb, .gb, .tb],
+            spellsOutZero: false,
             locale: Locale(identifier: L.currentCode)
         ))
     }
