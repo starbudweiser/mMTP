@@ -470,4 +470,49 @@ final class mMTPTests: XCTestCase {
             "huion-note-e"
         )
     }
+
+    func testReadBeyondFourGigabytesFailsInsteadOfReturningOtherBytes() throws {
+        final class CountingTransport: MTPTransport {
+            var writes = 0
+            func open() throws {}
+            func close() {}
+            func writeBulk(_ data: Data, timeoutMs: UInt32) throws { writes += 1 }
+            func readBulk(maxLength: Int, timeoutMs: UInt32) throws -> Data { throw MTPError.timeout }
+            func clearStall() {}
+        }
+        let tr = CountingTransport()
+        let client = MTPClient(transport: tr)
+        XCTAssertThrowsError(try client.readObject(handle: 5, offset: 5_000_000_000, length: 1024))
+        XCTAssertEqual(tr.writes, 0)
+    }
+
+    func testBridgeReportsTransferInProgress() {
+        let server = WebDAVServer()
+        let mock = MockMTPClient()
+        server.registerShare(WebDAVMountedShare(
+            slug: "huion", storageID: 0x0001_0001, displayName: "Huion X50", client: mock,
+            showHiddenFiles: { false }, storageInfo: { mock.storages[0] }
+        ))
+        let token = Data("\(server.authUser):\(server.authPass)".utf8).base64EncodedString()
+        var headers = ["authorization": "Basic \(token)", "depth": "1"]
+        _ = server.processRequest(method: "PROPFIND", rawTarget: "/huion/", headers: headers, body: Data())
+        XCTAssertFalse(server.isTransferring)
+        headers["depth"] = nil
+        _ = server.processRequest(method: "PUT", rawTarget: "/huion/DCIM/a.png", headers: headers, body: Data("x".utf8))
+        XCTAssertTrue(server.isTransferring)
+    }
+
+    func testDevicePrefsFollowDeviceNotPortAndSizesFollowLanguage() {
+        func device(_ location: UInt32) -> MTPDeviceDescriptor {
+            MTPDeviceDescriptor(id: "usb-\(location)", locationID: location, vendorID: 1, productID: 2,
+                                productName: "Tab", manufacturer: "X", serialNumber: "SN1", speedLabel: "USB")
+        }
+        XCTAssertEqual(device(1).prefsKey, device(2).prefsKey)
+        let previous = L.overrideLanguage
+        defer { L.overrideLanguage = previous }
+        L.overrideLanguage = .fr
+        XCTAssertTrue(ByteFormatter.format(2_000_000_000).contains("Go"))
+        L.overrideLanguage = .en
+        XCTAssertTrue(ByteFormatter.format(2_000_000_000).contains("GB"))
+    }
 }

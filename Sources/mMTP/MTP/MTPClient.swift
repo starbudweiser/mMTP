@@ -508,6 +508,10 @@ final class MTPClient: MTPClientProtocol {
 
     func readObject(handle: UInt32, offset: UInt64, length: UInt64?) throws -> Data {
         lock.lock(); defer { lock.unlock() }
+        // GetPartialObject n'adresse que 32 bits : au-delà de 4 Go, échouer plutôt que renvoyer d'autres octets
+        guard offset <= UInt64(UInt32.max) else {
+            throw MTPError.protocolError(MTPResponseCode.parameterNotSupported.rawValue)
+        }
         return try withReadRecovery {
             if offset == 0 && length == nil {
                 let (code, data, _) = try transaction(.getObject, params: [handle])

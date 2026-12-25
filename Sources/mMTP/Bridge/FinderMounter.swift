@@ -12,7 +12,7 @@ enum FinderMounter {
         var errorDescription: String? {
             switch self {
             case .netfsFailed(let code): return "NetFS (\(code))"
-            case .mountPointMissing: return "Point de montage introuvable"
+            case .mountPointMissing: return L.t("err.mount_point_missing")
             case .ejectFailed(let msg): return msg
             }
         }

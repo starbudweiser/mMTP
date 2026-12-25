@@ -61,7 +61,7 @@ final class AppStore: ObservableObject {
     }
 
     var isTransferBusy: Bool {
-        devices.contains { dev in
+        webdav.isTransferring || devices.contains { dev in
             dev.volumes.contains { $0.status == .mounting || $0.status == .ejecting }
         }
     }
@@ -210,7 +210,7 @@ final class AppStore: ObservableObject {
 
         // Ajouter les nouveaux appareils
         for desc in descriptors where !devices.contains(where: { $0.id == desc.id }) {
-            let prefs = devicePrefs[desc.id] ?? DeviceBehaviorPrefs(
+            let prefs = devicePrefs[desc.prefsKey] ?? devicePrefs[desc.id] ?? DeviceBehaviorPrefs(
                 autoMount: settings.autoMountGlobal,
                 openFinderOnMount: settings.openFinderGlobal,
                 showHiddenFiles: false
@@ -433,7 +433,7 @@ final class AppStore: ObservableObject {
         hiddenLock.withLock {
             showHiddenByDevice[deviceID] = devices[idx].behavior.showHiddenFiles
         }
-        devicePrefs[deviceID] = devices[idx].behavior
+        devicePrefs[devices[idx].descriptor.prefsKey] = devices[idx].behavior
         saveDevicePrefs()
     }
 
@@ -549,7 +549,7 @@ final class AppStore: ObservableObject {
             accessCapability: 0,
             maxCapacity: 256 * gb,
             freeSpaceInBytes: 144 * gb,
-            description: "Stockage interne",
+            description: L.t("demo.internal"),
             volumeLabel: "Huion X50"
         )
         let sdStorage = MTPStorageInfo(
@@ -559,7 +559,7 @@ final class AppStore: ObservableObject {
             accessCapability: 0,
             maxCapacity: 128 * gb,
             freeSpaceInBytes: 66 * gb,
-            description: "Carte SD SanDisk",
+            description: L.t("demo.sd"),
             volumeLabel: "SDCard"
         )
         let pixelStorage = MTPStorageInfo(
@@ -569,7 +569,7 @@ final class AppStore: ObservableObject {
             accessCapability: 0,
             maxCapacity: 256 * gb,
             freeSpaceInBytes: 180 * gb,
-            description: "Stockage interne",
+            description: L.t("demo.internal"),
             volumeLabel: "Pixel 9 Pro"
         )
 
@@ -595,8 +595,8 @@ final class AppStore: ObservableObject {
         selectedDeviceID = huion.id
         throughputMBps = 48
         activities = [
-            ActivityEntry(kind: .read, name: "Croquis_chapitre_4.CLIP", detail: "24,6 Mo"),
-            ActivityEntry(kind: .write, name: "Palette_aquarelle.PNG", detail: "3,2 Mo"),
+            ActivityEntry(kind: .read, name: "Croquis_chapitre_4.CLIP", detail: ByteFormatter.format(24_600_000)),
+            ActivityEntry(kind: .write, name: "Palette_aquarelle.PNG", detail: ByteFormatter.format(3_200_000)),
             ActivityEntry(kind: .mount, name: "/Volumes/Huion X50 (NetFS)", detail: L.t("state.mounted")),
             ActivityEntry(kind: .usb, name: "Huion X50", detail: "MTP 1.1")
         ]

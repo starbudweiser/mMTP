@@ -240,6 +240,8 @@ struct MainWindowView: View {
             StatusPill(text: L.t("state.mounted"), style: .ok)
         } else if dev.connectionState == .authRequired {
             StatusPill(text: L.t("state.auth_required"), style: .warn)
+        } else if case .busy = dev.connectionState {
+            StatusPill(text: L.t("state.error"), style: .danger)
         } else {
             StatusPill(text: L.t("state.available"), style: .warn)
         }
@@ -552,7 +554,7 @@ struct MainWindowView: View {
     private var activityCard: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                let speedSuffix = store.throughputMBps > 0 ? " · \(Int(store.throughputMBps)) Mo/s" : ""
+                let speedSuffix = store.throughputMBps > 0 ? " · " + L.t("main.speed", Int(store.throughputMBps)) : ""
                 sectionHeader(L.t("main.activity") + speedSuffix)
                 Spacer()
             }

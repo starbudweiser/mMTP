@@ -32,6 +32,22 @@ final class WebDAVServer {
     private var macMetadataBytes: Int = 0
     private var locks: [String: String] = [:]
     private var activeConnections: Int = 0
+    private var inflightTransfers = 0
+    private var lastTransferAt = Date.distantPast
+    /// Délai pendant lequel le Finder est considéré comme encore en train de copier (suite de requêtes).
+    private static let transferGrace: TimeInterval = 60
+
+    /// Vrai pendant une copie : sert à ne pas installer de mise à jour au milieu d'un transfert.
+    var isTransferring: Bool {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return inflightTransfers > 0 || Date().timeIntervalSince(lastTransferAt) < Self.transferGrace
+    }
+
+    private func noteTransfer(_ delta: Int = 0) {
+        stateLock.lock(); defer { stateLock.unlock() }
+        inflightTransfers = max(0, inflightTransfers + delta)
+        lastTransferAt = Date()
+    }
 
     private(set) var activePort: UInt16 = 0
     private(set) var isRunning = false
@@ -98,7 +114,7 @@ final class WebDAVServer {
 
         if let err = startError { throw err }
         guard activePort > 0 else {
-            throw NSError(domain: "mMTP.WebDAV", code: 1, userInfo: [NSLocalizedDescriptionKey: "Unable to bind 127.0.0.1"])
+            throw NSError(domain: "mMTP.WebDAV", code: 1, userInfo: [NSLocalizedDescriptionKey: L.t("err.bind")])
         }
         return activePort
     }
@@ -318,6 +334,7 @@ final class WebDAVServer {
             guard let self else { conn.cancel(); return }
             if error != nil { conn.cancel(); return }
             if let data { acc.data.append(data) }
+            if targetLength > Self.maxControlBodyBytes { self.noteTransfer() }
             if acc.data.count >= targetLength {
                 let body: Data
                 let leftover: Data
@@ -436,6 +453,7 @@ final class WebDAVServer {
             if error != nil { conn.cancel(); return }
             if let data {
                 acc.totalReceived += data.count
+                if acc.totalReceived > Self.maxControlBodyBytes { self.noteTransfer() }
                 if acc.totalReceived > maxBytes {
                     self.sendResponse(HTTPResponse(status: 413, reason: "Payload Too Large"), keepAlive: false, leftover: Data(), on: conn)
                     return
@@ -572,6 +590,10 @@ final class WebDAVServer {
         if relComponents.contains(where: Self.isMacOSMetadataName) {
             return handleMacMetadata(method: method, key: metaKey, href: pathOnly, headers: headers, body: body)
         }
+
+        let isTransfer = ["GET", "PUT", "MKCOL", "DELETE", "MOVE"].contains(method)
+        if isTransfer { noteTransfer(1) }
+        defer { if isTransfer { noteTransfer(-1) } }
 
         switch method {
         case "PROPFIND":

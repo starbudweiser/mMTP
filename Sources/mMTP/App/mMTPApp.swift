@@ -337,9 +337,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         let winMenuItem = NSMenuItem()
         main.addItem(winMenuItem)
-        let winMenu = NSMenu(title: "Window")
-        winMenu.addItem(NSMenuItem(title: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w"))
-        winMenu.addItem(NSMenuItem(title: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m"))
+        let winMenu = NSMenu(title: L.t("menu.window"))
+        winMenu.addItem(NSMenuItem(title: L.t("menu.close"), action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w"))
+        winMenu.addItem(NSMenuItem(title: L.t("menu.minimize"), action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m"))
         winMenuItem.submenu = winMenu
 
         NSApp.mainMenu = main

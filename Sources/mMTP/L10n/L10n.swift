@@ -188,7 +188,21 @@ enum L {
             // Erreurs
             "err.mount_failed": "Impossible de monter %@ : %@",
             "err.eject_failed": "Impossible d'éjecter %@ : %@",
-            "err.usb_claim": "Interface USB occupée (fermez Transfert d'images si ouvert)."
+            "err.usb_claim": "Interface USB occupée (fermez Transfert d'images si ouvert).",
+            "err.device_not_found": "Appareil USB MTP introuvable",
+            "err.timeout": "Délai USB dépassé",
+            "err.invalid_response": "Réponse MTP invalide",
+            "err.disconnected": "Appareil USB débranché",
+            "err.not_found": "Élément introuvable",
+            "err.read_only": "Stockage en lecture seule",
+            "err.bind": "Impossible d'ouvrir le port local sur 127.0.0.1",
+            "err.mount_point_missing": "Point de montage introuvable",
+            "menu.window": "Fenêtre",
+            "menu.close": "Fermer",
+            "menu.minimize": "Placer dans le Dock",
+            "main.speed": "%d Mo/s",
+            "demo.internal": "Stockage interne",
+            "demo.sd": "Carte SD SanDisk"
         ],
 
         "en": [
@@ -323,7 +337,21 @@ enum L {
 
             "err.mount_failed": "Unable to mount %@: %@",
             "err.eject_failed": "Unable to eject %@: %@",
-            "err.usb_claim": "USB interface busy (close Image Capture if open)."
+            "err.usb_claim": "USB interface busy (close Image Capture if open).",
+            "err.device_not_found": "USB MTP device not found",
+            "err.timeout": "USB timeout",
+            "err.invalid_response": "Invalid MTP response",
+            "err.disconnected": "USB device disconnected",
+            "err.not_found": "Item not found",
+            "err.read_only": "Storage is read-only",
+            "err.bind": "Unable to open the local port on 127.0.0.1",
+            "err.mount_point_missing": "Mount point not found",
+            "menu.window": "Window",
+            "menu.close": "Close",
+            "menu.minimize": "Minimize",
+            "main.speed": "%d MB/s",
+            "demo.internal": "Internal storage",
+            "demo.sd": "SanDisk SD card"
         ],
 
         "es": [
@@ -458,7 +486,21 @@ enum L {
 
             "err.mount_failed": "No se pudo montar %@: %@",
             "err.eject_failed": "No se pudo expulsar %@: %@",
-            "err.usb_claim": "Interfaz USB ocupada (cierre Captura de Imagen si está abierta)."
+            "err.usb_claim": "Interfaz USB ocupada (cierre Captura de Imagen si está abierta).",
+            "err.device_not_found": "Dispositivo USB MTP no encontrado",
+            "err.timeout": "Tiempo de espera USB agotado",
+            "err.invalid_response": "Respuesta MTP no válida",
+            "err.disconnected": "Dispositivo USB desconectado",
+            "err.not_found": "Elemento no encontrado",
+            "err.read_only": "Almacenamiento de solo lectura",
+            "err.bind": "No se pudo abrir el puerto local en 127.0.0.1",
+            "err.mount_point_missing": "Punto de montaje no encontrado",
+            "menu.window": "Ventana",
+            "menu.close": "Cerrar",
+            "menu.minimize": "Minimizar",
+            "main.speed": "%d MB/s",
+            "demo.internal": "Almacenamiento interno",
+            "demo.sd": "Tarjeta SD SanDisk"
         ],
 
         "it": [
@@ -593,7 +635,21 @@ enum L {
 
             "err.mount_failed": "Impossibile montare %@: %@",
             "err.eject_failed": "Impossibile espellere %@: %@",
-            "err.usb_claim": "Interfaccia USB occupata (chiudi Acquisizione Immagine se aperta)."
+            "err.usb_claim": "Interfaccia USB occupata (chiudi Acquisizione Immagine se aperta).",
+            "err.device_not_found": "Dispositivo USB MTP non trovato",
+            "err.timeout": "Tempo di attesa USB scaduto",
+            "err.invalid_response": "Risposta MTP non valida",
+            "err.disconnected": "Dispositivo USB scollegato",
+            "err.not_found": "Elemento non trovato",
+            "err.read_only": "Memoria di sola lettura",
+            "err.bind": "Impossibile aprire la porta locale su 127.0.0.1",
+            "err.mount_point_missing": "Punto di montaggio non trovato",
+            "menu.window": "Finestra",
+            "menu.close": "Chiudi",
+            "menu.minimize": "Contrai",
+            "main.speed": "%d MB/s",
+            "demo.internal": "Memoria interna",
+            "demo.sd": "Scheda SD SanDisk"
         ]
     ]
 }
